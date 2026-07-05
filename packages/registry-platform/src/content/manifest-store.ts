@@ -56,8 +56,11 @@ function packageVersionDigestEquals(digest: string) {
   // NOTE: metadata is stored double-encoded (a jsonb *string* holding JSON text,
   // jsonb_typeof = 'string'), so `metadata ->> 'digest'` is always NULL. The
   // `#>> '{}'` then `::jsonb` round-trip unwraps the string back into an object
-  // before extracting 'digest' — it is load-bearing, not a no-op. Do not simplify.
-  return sql`jsonb_extract_path_text((${packageVersions.metadata} #>> '{}')::jsonb, ${"digest"}) = ${digest}`;
+  // before extracting digest fields — it is load-bearing, not a no-op. Do not simplify.
+  return sql`(
+    jsonb_extract_path_text((${packageVersions.metadata} #>> '{}')::jsonb, ${"digest"}) = ${digest}
+    OR jsonb_extract_path_text((${packageVersions.metadata} #>> '{}')::jsonb, ${"blobDigest"}) = ${digest}
+  )`;
 }
 
 /**

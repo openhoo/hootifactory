@@ -47,6 +47,21 @@ async function withFakeDb<T>(
   return run(calls);
 }
 
+function sqlDebugText(value: unknown): string {
+  if (!value || typeof value !== "object") return String(value);
+  const chunks = (value as { queryChunks?: unknown[] }).queryChunks;
+  if (!Array.isArray(chunks)) return "";
+  return chunks
+    .map((chunk) => {
+      if (chunk && typeof chunk === "object" && "value" in chunk) {
+        const value = (chunk as { value: unknown }).value;
+        return Array.isArray(value) ? value.join("") : String(value);
+      }
+      return sqlDebugText(chunk);
+    })
+    .join("");
+}
+
 const ctx = () => createTestRegistryContext();
 
 describe("listExistingContentBlobRefDigests", () => {
@@ -281,6 +296,9 @@ describe("tag + version deletion helpers", () => {
       });
       // The usage decrement (update) only runs when rows were deleted.
       expect(calls.map((c) => c.op)).toContain("update");
+      const where = calls.find((call) => call.op === "where");
+      expect(sqlDebugText(where?.args[0])).toContain("digest");
+      expect(sqlDebugText(where?.args[0])).toContain("blobDigest");
       return c;
     });
     expect(count).toBe(2);
