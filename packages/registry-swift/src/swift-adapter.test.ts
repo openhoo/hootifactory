@@ -391,6 +391,28 @@ describe("Swift adapter handlers", () => {
     expect(await res.json()).toEqual({ identifiers: ["mona.linkedlist"] });
   });
 
+  test("does not trust a package claiming another repository url", async () => {
+    const ctx = ctxWithPackage();
+    ctx.data.packages.list = async () => [
+      { id: "pkg-evil", orgId: pkg.orgId, repositoryId: pkg.repositoryId, name: "evil.pkg" },
+    ];
+    ctx.data.versions.listLive = async () => [versionRow(storedMeta)];
+
+    const match = {
+      entry: { method: "GET", pattern: "/identifiers", handlerId: "identifiers" },
+      params: {},
+      path: "/identifiers",
+    } satisfies RouteMatch;
+    const res = await new SwiftAdapter().handle(
+      match,
+      new Request("https://registry.test/identifiers?url=https://github.com/mona/LinkedList"),
+      ctx,
+    );
+
+    expect(res.status).toBe(404);
+    expect(res.headers.get("content-type")).toBe("application/problem+json");
+  });
+
   test("returns a problem+json 404 when no package matches a repository url", async () => {
     const ctx = ctxWithPackage();
     ctx.data.packages.list = async () => [];

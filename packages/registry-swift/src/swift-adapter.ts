@@ -263,8 +263,17 @@ class SwiftAdapterState {
     for (const version of versions) {
       const client = readSwiftClientMetadata(version.metadata);
       const repoURL = (client.repositoryURLs ?? client.repositoryURL) as unknown;
-      if (typeof repoURL === "string" && repoURL === url) return true;
-      if (Array.isArray(repoURL) && repoURL.includes(url)) return true;
+      if (typeof repoURL === "string" && swiftRepositoryUrlMatchesPackage(repoURL, url, row.name)) {
+        return true;
+      }
+      if (
+        Array.isArray(repoURL) &&
+        repoURL.some((item) =>
+          typeof item === "string" ? swiftRepositoryUrlMatchesPackage(item, url, row.name) : false,
+        )
+      ) {
+        return true;
+      }
     }
     return false;
   }
@@ -344,3 +353,28 @@ const swiftDefinition = registryAdapter("swift")
 
 export class SwiftAdapter extends swiftDefinition.adapterClass() {}
 export const swiftRegistryPlugin = createRegistryAdapterPlugin(SwiftAdapter);
+
+function swiftRepositoryUrlMatchesPackage(claimedUrl: string, queryUrl: string, packageId: string) {
+  if (claimedUrl !== queryUrl) return false;
+  const identity = swiftPackageIdentityFromRepositoryUrl(claimedUrl);
+  return identity !== null && identity === packageId.toLowerCase();
+}
+
+function swiftPackageIdentityFromRepositoryUrl(value: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  const segments = url.pathname
+    .split("/")
+    .map((segment) => decodeURIComponent(segment).trim())
+    .filter(Boolean);
+  if (segments.length < 2) return null;
+  const owner = segments.at(-2);
+  const repo = segments.at(-1)?.replace(/\.git$/i, "");
+  if (!owner || !repo) return null;
+  return swiftPackageId(owner, repo);
+}
