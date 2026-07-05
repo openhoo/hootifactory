@@ -181,11 +181,16 @@ describe("P2 adapter", () => {
 
   test("GET /content.xml regenerates the metadata repository over live units", async () => {
     const ctx = p2Context();
-    ctx.data.packages.listNames = async () => [{ name: "org.example.bundle" }];
-    ctx.data.packages.findByName = async (name) => pkgRow(name);
-    ctx.data.versions.listLive = async (_pkg, opts) => {
+    ctx.data.packages.list = async () => [pkgRow("org.example.bundle")];
+    ctx.data.packages.findByName = async () => {
+      throw new Error("P2 index generation should not look up each package by name");
+    };
+    ctx.data.versions.listLive = async () => {
+      throw new Error("P2 index generation should batch live versions");
+    };
+    ctx.data.versions.listLiveForPackages = async (pkgs, opts) => {
       expect(opts).toEqual({ orderByCreated: "asc" });
-      return [versionRow(meta())];
+      return new Map([[pkgs[0]!.id, [versionRow(meta())]]]);
     };
 
     const res = await new P2Adapter().handle(
@@ -209,9 +214,9 @@ describe("P2 adapter", () => {
 
   test("GET /artifacts.xml regenerates the artifact repository", async () => {
     const ctx = p2Context();
-    ctx.data.packages.listNames = async () => [{ name: "org.example.bundle" }];
-    ctx.data.packages.findByName = async (name) => pkgRow(name);
-    ctx.data.versions.listLive = async () => [versionRow(meta())];
+    ctx.data.packages.list = async () => [pkgRow("org.example.bundle")];
+    ctx.data.versions.listLiveForPackages = async (pkgs) =>
+      new Map([[pkgs[0]!.id, [versionRow(meta())]]]);
 
     const res = await new P2Adapter().handle(
       match(
@@ -233,9 +238,9 @@ describe("P2 adapter", () => {
 
   test("GET /content.jar returns a jar-zipped copy of content.xml", async () => {
     const ctx = p2Context();
-    ctx.data.packages.listNames = async () => [{ name: "org.example.bundle" }];
-    ctx.data.packages.findByName = async (name) => pkgRow(name);
-    ctx.data.versions.listLive = async () => [versionRow(meta())];
+    ctx.data.packages.list = async () => [pkgRow("org.example.bundle")];
+    ctx.data.versions.listLiveForPackages = async (pkgs) =>
+      new Map([[pkgs[0]!.id, [versionRow(meta())]]]);
 
     const res = await new P2Adapter().handle(
       match(
@@ -523,12 +528,16 @@ describe("P2 adapter", () => {
       }
       return { versionId: `ver_${name}_${input.version}` };
     };
-    ctx.data.packages.listNames = async () =>
-      [...versionsByPackage.keys()].map((name) => ({ name }));
-    ctx.data.packages.findByName = async (name) =>
-      versionsByPackage.has(name) ? pkgRow(name) : null;
-    ctx.data.versions.listLive = async (pkg) =>
-      (versionsByPackage.get(pkg.name) ?? []).map((v) => versionRow(v.metadata as P2VersionMeta));
+    ctx.data.packages.list = async () => [...versionsByPackage.keys()].map((name) => pkgRow(name));
+    ctx.data.versions.listLiveForPackages = async (pkgs) =>
+      new Map(
+        pkgs.map((pkg) => [
+          pkg.id,
+          (versionsByPackage.get(pkg.name) ?? []).map((v) =>
+            versionRow(v.metadata as P2VersionMeta),
+          ),
+        ]),
+      );
     ctx.data.assets.findByScope = async ({ scope }) => assetsByScope.get(scope) ?? null;
     ctx.data.content.blobRefExists = async () => true;
     ctx.data.content.serveBlobIfClean = async ({ digest, contentType }) =>

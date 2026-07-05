@@ -2,6 +2,7 @@ import {
   bytesResponseWithEtag,
   createRegistryAdapterPlugin,
   Errors,
+  type RegistryPackageVersionRow,
   type RegistryRequestContext,
   type RegistryRouteParamSpec,
   registryAdapter,
@@ -50,12 +51,14 @@ const P2_INDEX_BODY = [
 class P2AdapterState {
   /** Collect every live installable unit across all packages for index regeneration. */
   private async liveUnits(ctx: RegistryRequestContext): Promise<P2VersionMeta[]> {
-    const names = await ctx.data.packages.listNames();
+    const packages = await ctx.data.packages.list();
+    const versionsByPackageId =
+      packages.length > 0
+        ? await ctx.data.versions.listLiveForPackages(packages, { orderByCreated: "asc" })
+        : new Map<string, RegistryPackageVersionRow[]>();
     const units: P2VersionMeta[] = [];
-    for (const { name } of names) {
-      const pkg = await ctx.data.packages.findByName(name);
-      if (!pkg) continue;
-      const rows = await ctx.data.versions.listLive(pkg, { orderByCreated: "asc" });
+    for (const pkg of packages) {
+      const rows = versionsByPackageId.get(pkg.id) ?? [];
       for (const row of rows) {
         const meta = parseP2VersionMeta(row.metadata);
         if (meta) units.push(meta);
