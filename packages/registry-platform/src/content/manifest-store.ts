@@ -39,7 +39,7 @@ interface ContentTagRow {
 }
 
 interface ContentVersionMetadataRow {
-  metadata: { digest?: unknown };
+  metadata: unknown;
 }
 
 export interface UpsertContentManifestInput {
@@ -61,6 +61,20 @@ function packageVersionDigestEquals(digest: string) {
     jsonb_extract_path_text((${packageVersions.metadata} #>> '{}')::jsonb, ${"digest"}) = ${digest}
     OR jsonb_extract_path_text((${packageVersions.metadata} #>> '{}')::jsonb, ${"blobDigest"}) = ${digest}
   )`;
+}
+
+function packageVersionMetadataDigest(metadata: unknown): string | null {
+  let value = metadata;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  if (!value || typeof value !== "object") return null;
+  const digest = (value as { digest?: unknown }).digest;
+  return typeof digest === "string" ? digest : null;
 }
 
 /**
@@ -484,8 +498,8 @@ export async function listLiveContentManifestsForPackage(
 
   const digests = new Set<string>(tagRows.map((row) => row.digest));
   for (const row of versionRows) {
-    const digest = row.metadata.digest;
-    if (typeof digest === "string") digests.add(digest);
+    const digest = packageVersionMetadataDigest(row.metadata);
+    if (digest) digests.add(digest);
   }
   if (digests.size === 0) return [];
 

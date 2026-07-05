@@ -357,10 +357,15 @@ describe("listLiveContentManifestsForPackage", () => {
     const rows = await withFakeDb(
       [
         [{ digest: "sha256:a" }],
-        [{ metadata: { digest: "sha256:b" } }, { metadata: {} }],
+        [
+          { metadata: { digest: "sha256:b" } },
+          { metadata: JSON.stringify({ digest: "sha256:c" }) },
+          { metadata: {} },
+        ],
         [
           { digest: "sha256:a", raw: "{}" },
           { digest: "sha256:b", raw: "{}" },
+          { digest: "sha256:c", raw: "{}" },
         ],
       ],
       async () => {
@@ -368,7 +373,7 @@ describe("listLiveContentManifestsForPackage", () => {
         return listLiveContentManifestsForPackage(ctx(), "p1");
       },
     );
-    expect(rows).toHaveLength(2);
+    expect(rows).toHaveLength(3);
   });
 
   test("returns [] when no digests are referenced", async () => {
