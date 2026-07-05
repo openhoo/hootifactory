@@ -40,14 +40,17 @@ function textResponse(body = TEXT_BODY): Response {
   });
 }
 
+const packumentOpts = {
+  module: npmModule,
+  handlerId: "packument",
+  cacheScope: "repo-1\n/npm/pkg\nprincipal:user-1",
+};
+
 describe("registry response compression", () => {
   test("compresses negotiated text metadata and marks the encoding variant", async () => {
     clearCompressedResponseCacheForTest();
 
-    const compressed = await compressRegistryResponse(gzipRequest(), textResponse(), {
-      module: npmModule,
-      handlerId: "packument",
-    });
+    const compressed = await compressRegistryResponse(gzipRequest(), textResponse(), packumentOpts);
 
     expect(compressed.headers.get("content-encoding")).toBe("gzip");
     expect(compressed.headers.get("vary")).toBe("Accept-Encoding");
@@ -61,7 +64,7 @@ describe("registry response compression", () => {
   test("reuses cached gzip bytes for the same etag and content type", async () => {
     clearCompressedResponseCacheForTest();
 
-    const opts = { module: npmModule, handlerId: "packument" };
+    const opts = packumentOpts;
     await compressRegistryResponse(gzipRequest(), textResponse(), opts);
     expect(compressedResponseCacheSizeForTest()).toBe(1);
 
@@ -73,6 +76,35 @@ describe("registry response compression", () => {
     expect(compressedResponseCacheSizeForTest()).toBe(1);
   });
 
+  test("does not reuse cached gzip bytes across scoped request variants", async () => {
+    clearCompressedResponseCacheForTest();
+
+    const first = await compressRegistryResponse(
+      gzipRequest(),
+      textResponse("first ".repeat(128)),
+      {
+        ...packumentOpts,
+        cacheScope: "repo-1\n/npm/private\nprincipal:user-1",
+      },
+    );
+    const second = await compressRegistryResponse(
+      gzipRequest(),
+      textResponse("second ".repeat(128)),
+      {
+        ...packumentOpts,
+        cacheScope: "repo-2\n/npm/private\nprincipal:user-2",
+      },
+    );
+
+    expect(compressedResponseCacheSizeForTest()).toBe(2);
+    expect(gunzipSync(Buffer.from(await first.arrayBuffer())).toString("utf8")).toBe(
+      "first ".repeat(128),
+    );
+    expect(gunzipSync(Buffer.from(await second.arrayBuffer())).toString("utf8")).toBe(
+      "second ".repeat(128),
+    );
+  });
+
   test("skips unsafe or uncacheable responses", async () => {
     clearCompressedResponseCacheForTest();
 
@@ -82,14 +114,14 @@ describe("registry response compression", () => {
         headers: { "accept-encoding": "gzip" },
       }),
       textResponse(),
-      { module: npmModule, handlerId: "packument" },
+      packumentOpts,
     );
     expect(head.headers.get("content-encoding")).toBeNull();
 
     const noEtag = await compressRegistryResponse(
       gzipRequest(),
       new Response(TEXT_BODY, { headers: { "content-type": "application/json" } }),
-      { module: npmModule, handlerId: "packument" },
+      packumentOpts,
     );
     expect(noEtag.headers.get("content-encoding")).toBeNull();
 
@@ -98,7 +130,7 @@ describe("registry response compression", () => {
       new Response(TEXT_BODY, {
         headers: { "content-type": "application/octet-stream", etag: '"blob"' },
       }),
-      { module: npmModule, handlerId: "packument" },
+      packumentOpts,
     );
     expect(binary.headers.get("content-encoding")).toBeNull();
   });
@@ -107,6 +139,7 @@ describe("registry response compression", () => {
     const response = await compressRegistryResponse(gzipRequest(), textResponse("v1.0.0\n"), {
       module: goModule,
       handlerId: "list",
+      cacheScope: "repo-1\n/go/list\nanonymous",
     });
 
     expect(response.headers.get("content-encoding")).toBeNull();
@@ -127,7 +160,7 @@ describe("registry response compression", () => {
     const compressed = await compressRegistryResponse(
       new Request("https://registry.test/npm/pkg", { headers: { "accept-encoding": "*" } }),
       res,
-      { module: npmModule, handlerId: "packument" },
+      packumentOpts,
     );
 
     expect(compressed.headers.get("content-encoding")).toBe("gzip");
@@ -139,7 +172,7 @@ describe("registry response compression", () => {
     const res = await compressRegistryResponse(
       gzipRequest({ "accept-encoding": "gzip;q=0" }),
       textResponse(),
-      { module: npmModule, handlerId: "packument" },
+      packumentOpts,
     );
     expect(res.headers.get("content-encoding")).toBeNull();
   });
@@ -155,6 +188,7 @@ describe("registry response compression", () => {
     const compressed = await compressRegistryResponse(gzipRequest(), res, {
       module: npmModule,
       handlerId: "packument",
+      cacheScope: "repo-1\n/npm/pkg\nprincipal:user-1",
     });
     expect(compressed.headers.get("content-encoding")).toBeNull();
   });
@@ -170,6 +204,7 @@ describe("registry response compression", () => {
     const compressed = await compressRegistryResponse(gzipRequest(), res, {
       module: npmModule,
       handlerId: "packument",
+      cacheScope: "repo-1\n/npm/pkg\nprincipal:user-1",
     });
     expect(compressed.headers.get("content-encoding")).toBe("br");
   });
@@ -182,6 +217,7 @@ describe("registry response compression", () => {
     const response = await compressRegistryResponse(gzipRequest(), textResponse(), {
       module: npmModule,
       handlerId: "tarball",
+      cacheScope: "repo-1\n/npm/pkg\nprincipal:user-1",
     });
     expect(response.headers.get("content-encoding")).toBeNull();
   });

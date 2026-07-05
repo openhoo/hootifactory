@@ -31,6 +31,14 @@ import { stripBodyForFallbackHead } from "./registry-utils";
 import { compressRegistryResponse } from "./response-compression";
 import type { AppEnv } from "./types";
 
+function compressionPrincipalScope(principal: AppEnv["Variables"]["principal"]): string {
+  if (principal.kind === "user") return `user:${principal.userId}`;
+  if (principal.kind === "token")
+    return `token:${principal.tokenId}:${principal.ownerUserId ?? ""}`;
+  if (principal.kind === "registryToken") return `registry:${principal.subject}`;
+  return principal.kind;
+}
+
 /**
  * Catch-all registry dispatch: resolve repo -> adapter -> route -> authorize ->
  * handle. Runs after all explicit app routes.
@@ -193,6 +201,14 @@ export async function handleRegistryRequest(c: Context<AppEnv>): Promise<Respons
           return compressRegistryResponse(c.req.raw, stripBodyForFallbackHead(fellBackToGet, res), {
             module: adapter,
             handlerId: match.entry.handlerId,
+            cacheScope: [
+              repo.id,
+              repo.mountPath,
+              match.entry.pattern,
+              url.pathname,
+              url.search,
+              compressionPrincipalScope(principal),
+            ].join("\n"),
           });
         },
       );

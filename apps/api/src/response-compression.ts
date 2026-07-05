@@ -77,6 +77,7 @@ export async function compressRegistryResponse(
   opts: {
     module: Pick<RegistryPlugin, "compressibleContentTypes" | "compressibleHandlers">;
     handlerId: string;
+    cacheScope: string;
   },
 ): Promise<Response> {
   if (req.method === "HEAD" || res.status !== 200 || !res.body) return res;
@@ -90,7 +91,9 @@ export async function compressRegistryResponse(
   const contentLength = res.headers.get("content-length");
   if (contentLength && Number(contentLength) > COMPRESSED_RESPONSE_MAX_BYTES) return res;
 
-  const cacheKey = `gzip:${res.headers.get("content-type") ?? ""}:${etag}`;
+  const cacheKey = `gzip:${opts.cacheScope}:${opts.handlerId}:${
+    res.headers.get("content-type") ?? ""
+  }:${etag}`;
   let compressed = compressedResponseCache.get(cacheKey);
   if (!compressed) {
     const outcome = await limitCompression(
