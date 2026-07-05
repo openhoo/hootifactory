@@ -84,6 +84,11 @@ export async function startUpload(
         scope: image,
         path: `${image}/blobs/${digest}`,
         mediaType: "application/octet-stream",
+        scan: {
+          name: image,
+          version: digest,
+          mediaType: "application/octet-stream",
+        },
       },
     }).catch((err) => {
       if (err instanceof InvalidDigestError) {
@@ -299,6 +304,12 @@ export async function putUpload(
         path: `${image}/blobs/${digest}`,
         mediaType: "application/octet-stream",
         sizeBytes: committed.size,
+        scanInput: {
+          digest,
+          name: image,
+          version: digest,
+          mediaType: "application/octet-stream",
+        },
       });
       await ctx.data.content.staging.deleteKey(committed.storageKey).catch(() => {});
       await deleteUploadChunks(ctx, committed.chunks);
@@ -354,16 +365,25 @@ async function tryCrossRepositoryMount(input: {
       visibility: source.visibility,
     });
     if (decision.allowed) {
-      await input.ctx.data.content.ensureBlobRef({
+      const ref = await input.ctx.data.content.ensureBlobRef({
         digest: input.mount,
         kind: "oci_layer",
         scope: input.image,
-        asset: {
-          role: "oci_layer",
-          scope: input.image,
-          path: `${input.image}/blobs/${input.mount}`,
+      });
+      await input.ctx.data.assets.upsert({
+        digest: input.mount,
+        role: "oci_layer",
+        scope: input.image,
+        blobRefId: ref.blobRefId,
+        path: `${input.image}/blobs/${input.mount}`,
+        mediaType: "application/octet-stream",
+        sizeBytes: ref.size,
+        metadata: { mountedFrom: source.full },
+        scanInput: {
+          digest: input.mount,
+          name: input.image,
+          version: input.mount,
           mediaType: "application/octet-stream",
-          metadata: { mountedFrom: source.full },
         },
       });
       return buildOciBlobCreatedResponse({

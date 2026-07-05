@@ -168,6 +168,25 @@ describe("OCI startUpload", () => {
       ensuredScope = input.scope;
       return { digest: input.digest, size: 0, refCreated: false, blobRefId: "ref_mount" };
     };
+    ctx.data.assets.upsert = async (input) => {
+      expect(input).toMatchObject({
+        digest: MOUNT_DIGEST,
+        role: "oci_layer",
+        scope: IMAGE,
+        blobRefId: "ref_mount",
+        path: `${IMAGE}/blobs/${MOUNT_DIGEST}`,
+        mediaType: "application/octet-stream",
+        sizeBytes: 0,
+        metadata: { mountedFrom: "acme/source/lib/base" },
+        scanInput: {
+          digest: MOUNT_DIGEST,
+          name: IMAGE,
+          version: MOUNT_DIGEST,
+          mediaType: "application/octet-stream",
+        },
+      });
+      return {} as never;
+    };
 
     const response = await startUpload(
       IMAGE,

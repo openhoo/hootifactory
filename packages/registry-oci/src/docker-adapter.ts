@@ -203,6 +203,9 @@ class DockerAdapterState {
   ): Promise<Response> {
     const blob = await ctx.data.content.getBlobRef({ digest, kind: "oci_layer", scope: image });
     if (!blob) throw Errors.blobUnknown({ digest });
+    if (await ctx.data.content.isArtifactBlocked(digest)) {
+      throw Errors.denied({ reason: "blocked by scan policy" });
+    }
     // Defense-in-depth: a layer reachable only through blocked manifests is blocked too.
     if (await isOciBlobBlocked(ctx, { image, digest })) {
       throw Errors.denied({ reason: "blocked by scan policy" });

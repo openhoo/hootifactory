@@ -115,7 +115,7 @@ function uploadSession(
     offsetBytes: 0,
     state: "open",
     multipart: null,
-    expiresAt: new Date("2026-07-04T00:00:00.000Z"),
+    expiresAt: new Date(Date.now() + 60_000),
     createdAt: new Date("2026-01-03T00:00:00.000Z"),
     updatedAt: new Date("2026-01-03T00:00:00.000Z"),
     ...overrides,
@@ -326,6 +326,12 @@ describe("Docker adapter contract", () => {
       expect(input.blobRefId).toBe("blob_ref_1");
       expect(input.sizeBytes).toBe(5);
       expect(input.scope).toBe(pkg.name);
+      expect(input.scanInput).toEqual({
+        digest: UPLOAD_DIGEST,
+        name: pkg.name,
+        version: UPLOAD_DIGEST,
+        mediaType: "application/octet-stream",
+      });
       return {
         id: "asset_1",
         orgId: "org_1",
@@ -496,6 +502,11 @@ describe("Docker adapter contract", () => {
         scope: pkg.name,
         path: `${pkg.name}/blobs/${UPLOAD_DIGEST}`,
         mediaType: "application/octet-stream",
+        scan: {
+          name: pkg.name,
+          version: UPLOAD_DIGEST,
+          mediaType: "application/octet-stream",
+        },
       });
       await expect(readStreamText(input.data)).resolves.toBe("layer");
       return {
@@ -744,6 +755,10 @@ describe("Docker adapter contract", () => {
         },
       };
     };
+    testCtx.data.content.isArtifactBlocked = async (digest) => {
+      expect(digest).toBe(UPLOAD_DIGEST);
+      return false;
+    };
     testCtx.data.packages.findByName = async () => pkg;
     testCtx.data.contentStore.listManifestDigestsReferencingBlob = async () => [];
     testCtx.data.content.areAllArtifactsBlocked = async () => false;
@@ -761,6 +776,40 @@ describe("Docker adapter contract", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("docker-content-digest")).toBe(UPLOAD_DIGEST);
     await expect(response.text()).resolves.toBe("layer");
+  });
+
+  test("blocks unmanifested layer reads until the layer digest has a clean verdict", async () => {
+    const testCtx = createTestRegistryContext();
+    testCtx.repo = { ...testCtx.repo, moduleId: "docker", mountPath: "v2/acme/containers" };
+    testCtx.data.content.getBlobRef = async () => ({
+      digest: UPLOAD_DIGEST,
+      size: 5,
+      get: () => {
+        throw new Error("blocked layer should never stream");
+      },
+      getRange: () => {
+        throw new Error("blocked layer should never stream");
+      },
+    });
+    testCtx.data.content.isArtifactBlocked = async (digest) => {
+      expect(digest).toBe(UPLOAD_DIGEST);
+      return true;
+    };
+    testCtx.data.packages.findByName = async () => {
+      throw new Error("direct layer scan gate should run before manifest reference checks");
+    };
+
+    await expect(
+      new DockerAdapter().handle(
+        {
+          entry: { method: "GET", pattern: "/:name+/blobs/:digest", handlerId: "getBlob" },
+          params: { name: pkg.name, digest: UPLOAD_DIGEST },
+          path: `/team/api/blobs/${UPLOAD_DIGEST}`,
+        },
+        new Request(`https://registry.test/v2/acme/containers/team/api/blobs/${UPLOAD_DIGEST}`),
+        testCtx,
+      ),
+    ).rejects.toMatchObject({ code: "DENIED" });
   });
 
   test("returns 404 for an unknown blob digest", async () => {
@@ -794,6 +843,7 @@ describe("Docker adapter contract", () => {
         throw new Error("blocked blobs should never stream");
       },
     });
+    testCtx.data.content.isArtifactBlocked = async () => false;
     testCtx.data.packages.findByName = async () => pkg;
     testCtx.data.contentStore.listManifestDigestsReferencingBlob = async () => [DIGEST];
     testCtx.data.content.areAllArtifactsBlocked = async () => true;
