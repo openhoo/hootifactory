@@ -154,9 +154,10 @@ describe("Alpine adapter", () => {
   test("GET /<arch>/APKINDEX.tar.gz regenerates the index for the arch, cacheable", async () => {
     const ctx = alpineContext();
     const { apk, meta } = helloFixture("x86_64");
-    ctx.data.packages.listNames = async () => [{ name: "hello" }];
-    ctx.data.packages.findByName = async (name) => pkgRow(name);
-    ctx.data.versions.listLive = async () => [versionRow(meta)];
+    const pkg = pkgRow("hello");
+    ctx.data.packages.list = async () => [pkg];
+    ctx.data.versions.listLiveForPackages = async (packages) =>
+      new Map(packages.map((row) => [row.id, [versionRow(meta)]]));
 
     const res = await new AlpineAdapter().handle(
       { entry: INDEX_MATCH, params: { arch: "x86_64" }, path: "/x86_64/APKINDEX.tar.gz" },
@@ -198,9 +199,10 @@ describe("Alpine adapter", () => {
 
   test("APKINDEX excludes versions whose stored arch differs", async () => {
     const ctx = alpineContext();
-    ctx.data.packages.listNames = async () => [{ name: "hello" }];
-    ctx.data.packages.findByName = async (name) => pkgRow(name);
-    ctx.data.versions.listLive = async () => [versionRow(helloMeta("aarch64"))];
+    const pkg = pkgRow("hello");
+    ctx.data.packages.list = async () => [pkg];
+    ctx.data.versions.listLiveForPackages = async (packages) =>
+      new Map(packages.map((row) => [row.id, [versionRow(helloMeta("aarch64"))]]));
 
     const res = await new AlpineAdapter().handle(
       { entry: INDEX_MATCH, params: { arch: "x86_64" }, path: "/x86_64/APKINDEX.tar.gz" },
@@ -239,9 +241,11 @@ describe("Alpine adapter", () => {
 
   test("download 404s when no live version matches the filename", async () => {
     const ctx = alpineContext();
-    ctx.data.packages.listNames = async () => [{ name: "hello" }];
-    ctx.data.packages.findByName = async (name) => pkgRow(name);
-    ctx.data.versions.listLive = async () => [versionRow(helloMeta("x86_64"))];
+    ctx.data.packages.listNames = async () => {
+      throw new Error("download misses must not scan every package");
+    };
+    ctx.data.packages.findByName = async (name) => (name === "other" ? pkgRow(name) : null);
+    ctx.data.versions.listLive = async () => [];
 
     await expect(
       new AlpineAdapter().handle(

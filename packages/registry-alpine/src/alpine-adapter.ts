@@ -9,7 +9,14 @@ import {
 } from "@hootifactory/registry";
 import { type AlpineVersionMeta, parseAlpineVersionMeta } from "./alpine-meta";
 import { ALPINE_APK_KIND, alpineBlobScope, handleAlpinePublish } from "./alpine-publish-lifecycle";
-import { AlpineApkFilenameSchema, AlpineArchSchema, isValidAlpineArch } from "./alpine-validation";
+import {
+  AlpineApkFilenameSchema,
+  AlpineArchSchema,
+  apkFilename,
+  isValidAlpineArch,
+  isValidAlpineName,
+  isValidAlpineVersion,
+} from "./alpine-validation";
 import { type ApkIndexEntry, buildApkIndexTarGz } from "./apkindex";
 
 const APKINDEX_NAME = "APKINDEX.tar.gz";
@@ -25,6 +32,24 @@ const apkFilenameParam: RegistryRouteParamSpec = {
   code: "NAME_INVALID",
   message: "invalid .apk filename",
 };
+
+function candidatePackageNamesForFilename(filename: string): string[] {
+  if (!filename.endsWith(".apk")) return [];
+  const stem = filename.slice(0, -".apk".length);
+  const names: string[] = [];
+  for (let index = stem.lastIndexOf("-"); index > 0; index = stem.lastIndexOf("-", index - 1)) {
+    const name = stem.slice(0, index);
+    const version = stem.slice(index + 1);
+    if (
+      isValidAlpineName(name) &&
+      isValidAlpineVersion(version) &&
+      apkFilename(name, version) === filename
+    ) {
+      names.push(name);
+    }
+  }
+  return names;
+}
 
 /**
  * Alpine (apk) repository. Publishing a `.apk` into `<arch>` parses its
@@ -100,8 +125,14 @@ class AlpineAdapterState {
     arch: string,
     filename: string,
   ): Promise<AlpineVersionMeta | null> {
-    for (const meta of await this.liveMetaForArch(ctx, arch)) {
-      if (meta.filename === filename) return meta;
+    if (!isValidAlpineArch(arch)) return null;
+    for (const name of candidatePackageNamesForFilename(filename)) {
+      const pkg = await ctx.data.packages.findByName(name);
+      if (!pkg) continue;
+      for (const row of await ctx.data.versions.listLive(pkg)) {
+        const meta = parseAlpineVersionMeta(row.metadata);
+        if (meta && meta.arch === arch && meta.filename === filename) return meta;
+      }
     }
     return null;
   }
@@ -112,12 +143,11 @@ class AlpineAdapterState {
     arch: string,
   ): Promise<AlpineVersionMeta[]> {
     if (!isValidAlpineArch(arch)) return [];
-    const names = await ctx.data.packages.listNames();
+    const packages = await ctx.data.packages.list();
+    const liveByPackageId = await ctx.data.versions.listLiveForPackages(packages);
     const metas: AlpineVersionMeta[] = [];
-    for (const { name } of names) {
-      const pkg = await ctx.data.packages.findByName(name);
-      if (!pkg) continue;
-      for (const row of await ctx.data.versions.listLive(pkg)) {
+    for (const pkg of packages) {
+      for (const row of liveByPackageId.get(pkg.id) ?? []) {
         const meta = parseAlpineVersionMeta(row.metadata);
         if (meta && meta.arch === arch) metas.push(meta);
       }
