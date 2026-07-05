@@ -40,13 +40,13 @@ function randomBytes(): Uint8Array {
   return crypto.getRandomValues(new Uint8Array(48));
 }
 
-async function seedRepo(name: string): Promise<string> {
+async function seedRepo(name: string, moduleId = "test"): Promise<string> {
   const [r] = await db
     .insert(repositories)
     .values({
       orgId,
       name,
-      moduleId: "test",
+      moduleId,
       mountPath: `${orgId}/${name}`,
       storagePrefix: `${orgId}/${name}`,
     })
@@ -62,10 +62,15 @@ async function seedPackage(repoId: string, name: string): Promise<string> {
   return p!.id;
 }
 
-async function seedVersion(packageId: string, version: string, createdAt: Date): Promise<string> {
+async function seedVersion(
+  packageId: string,
+  version: string,
+  createdAt: Date,
+  metadata: Record<string, unknown> = {},
+): Promise<string> {
   const [v] = await db
     .insert(packageVersions)
-    .values({ orgId, packageId, version, createdAt })
+    .values({ orgId, packageId, version, createdAt, metadata })
     .returning({ id: packageVersions.id });
   return v!.id;
 }
@@ -74,7 +79,7 @@ async function seedAsset(
   repoId: string,
   opts: {
     packageId: string;
-    packageVersionId: string;
+    packageVersionId?: string | null;
     digest: string;
     scope: string;
     size: number;
@@ -84,7 +89,7 @@ async function seedAsset(
     orgId,
     repositoryId: repoId,
     packageId: opts.packageId,
-    packageVersionId: opts.packageVersionId,
+    packageVersionId: opts.packageVersionId ?? null,
     digest: opts.digest,
     role: "layer",
     scope: opts.scope,
@@ -149,6 +154,21 @@ async function versionDeleted(id: string): Promise<boolean> {
     .select({ deletedAt: packageVersions.deletedAt })
     .from(packageVersions)
     .where(eq(packageVersions.id, id))
+    .limit(1);
+  return row?.deletedAt != null;
+}
+
+async function assetDeleted(repoId: string, digest: string, scope: string): Promise<boolean> {
+  const [row] = await db
+    .select({ deletedAt: registryAssets.deletedAt })
+    .from(registryAssets)
+    .where(
+      and(
+        eq(registryAssets.repositoryId, repoId),
+        eq(registryAssets.digest, digest),
+        eq(registryAssets.scope, scope),
+      ),
+    )
     .limit(1);
   return row?.deletedAt != null;
 }
@@ -279,6 +299,39 @@ describe("applyRetention CAS/quota reclamation (DB + MinIO)", () => {
     expect(await blobExists(digest)).toBe(true);
     // No storage refund because the org still references the digest.
     expect(await usedStorage()).toBe(beforeStorage);
+    expect(await usedArtifacts()).toBe(1);
+  });
+
+  test("tombstones unlinked path assets when pruned version metadata is their only keeper", async () => {
+    const mavenRepo = await seedRepo("ret-maven-path", "maven");
+    const data = randomBytes();
+    const digest = computeDigest(data);
+    const scope = "com/example/app/1.0.0/app-1.0.0.jar";
+    createdDigests.add(digest);
+    await storeBlobWithRef(ctxFor(mavenRepo), { data, kind: "maven_file", scope });
+
+    const pkg = await seedPackage(mavenRepo, "com.example:app");
+    const base = Date.parse("2026-04-01T00:00:00.000Z");
+    const v1 = await seedVersion(pkg, "1.0.0", new Date(base), { binaryDigests: [digest] });
+    const v2 = await seedVersion(pkg, "2.0.0", new Date(base + 1000), {});
+    await seedAsset(mavenRepo, {
+      packageId: pkg,
+      packageVersionId: null,
+      digest,
+      scope,
+      size: data.byteLength,
+    });
+    await setUsedArtifacts(2);
+    const beforeStorage = await usedStorage();
+
+    const pruned = await applyRetention(mavenRepo, 1);
+
+    expect(pruned).toBe(1);
+    expect(await versionDeleted(v1)).toBe(true);
+    expect(await versionDeleted(v2)).toBe(false);
+    expect(await assetDeleted(mavenRepo, digest, scope)).toBe(true);
+    expect(await repoRefExists(mavenRepo, digest)).toBe(false);
+    expect(await usedStorage()).toBe(beforeStorage - data.byteLength);
     expect(await usedArtifacts()).toBe(1);
   });
 });

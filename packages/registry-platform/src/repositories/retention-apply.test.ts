@@ -25,7 +25,8 @@ function fakeDb(opts: { builderRows?: unknown[][]; executeRows?: unknown[][] }) 
         return (cb: (tx: unknown) => Promise<unknown>) => cb(builder);
       }
       if (prop === "execute") {
-        return async () => {
+        return async (...args: unknown[]) => {
+          calls.push({ op: "execute", args });
           const rows = executeRows[executeCount] ?? [];
           executeCount += 1;
           return rows;
@@ -46,11 +47,11 @@ function fakeDb(opts: { builderRows?: unknown[][]; executeRows?: unknown[][] }) 
 
 async function withMocks<T>(
   opts: { builderRows?: unknown[][]; executeRows?: unknown[][] },
-  run: () => Promise<T>,
+  run: (calls: { op: string; args: unknown[] }[]) => Promise<T>,
 ): Promise<T> {
   const realDb = await import("@hootifactory/db");
   const realStorage = await import("@hootifactory/storage");
-  const { builder } = fakeDb(opts);
+  const { builder, calls } = fakeDb(opts);
   await mock.module("@hootifactory/db", () => ({ ...realDb, db: builder }));
   await mock.module("@hootifactory/storage", () => ({
     ...realStorage,
@@ -59,7 +60,18 @@ async function withMocks<T>(
   // deleteUnreferencedCasBlob is imported from ../content and itself opens a tx;
   // stub it so the post-commit CAS sweep is a no-op.
   await mock.module("../content", () => ({ deleteUnreferencedCasBlob: async () => {} }));
-  return run();
+  return run(calls);
+}
+
+function sqlText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!value || typeof value !== "object") return "";
+  const chunks = (value as { queryChunks?: unknown[] }).queryChunks;
+  if (Array.isArray(chunks)) return chunks.map(sqlText).join(" ");
+  const valueString = (value as { value?: unknown }).value;
+  if (typeof valueString === "string") return valueString;
+  if (Array.isArray(valueString)) return valueString.map(sqlText).join(" ");
+  return "";
 }
 
 describe("applyRetention", () => {
@@ -110,8 +122,8 @@ describe("applyRetention", () => {
     expect(pruned).toBe(2);
   });
 
-  test("releases blob refs for pruned assets whose digest no surviving version needs", async () => {
-    const pruned = await withMocks(
+  test("releases blob refs and tombstones unlinked assets whose digest no surviving version needs", async () => {
+    const { pruned, executeSql } = await withMocks(
       {
         // builder reads, in order: repo lookup, then the live-versions read inside
         // the digest-reconciliation branch (none live).
@@ -122,18 +134,30 @@ describe("applyRetention", () => {
           [{ packageId: "p1", tag: "latest" }], // deleted tags incl. the latest tag
           [], // latest_version recompute
           [], // latest-tag re-point (latestTagPackageIds present)
-          [], // live registry_assets referencing the candidate digests: none
+          [], // live version-linked registry_assets referencing the candidate digests: none
+          [], // soft-delete unlinked/stale registry_assets for release digests
           [], // advisory locks for release digests
           [{ digest: "sha256:dead" }], // deleted blob_refs returning
           [{ digest: "sha256:dead", refCount: 0, sizeBytes: 10, stillReferencedByOrg: false }], // released blobs
           [], // adjustStorageUsedTx update (storageDelta != 0)
         ],
       },
-      async () => {
+      async (calls) => {
         const { applyRetention } = await import("./retention");
-        return applyRetention("repo_1", 1);
+        return {
+          pruned: await applyRetention("repo_1", 1),
+          executeSql: calls
+            .filter((call) => call.op === "execute")
+            .map((call) => sqlText(call.args[0])),
+        };
       },
     );
     expect(pruned).toBe(1);
+    expect(executeSql.some((sql) => sql.includes("inner join package_versions pv"))).toBe(true);
+    expect(
+      executeSql.some(
+        (sql) => sql.includes("update registry_assets") && sql.includes("release_digests"),
+      ),
+    ).toBe(true);
   });
 });

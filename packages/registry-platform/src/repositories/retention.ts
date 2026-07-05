@@ -223,18 +223,22 @@ export async function applyRetention(repositoryId: string, keepLastN: number): P
     }
 
     if (prunedDigests.size > 0) {
-      // Digests still referenced by a surviving live asset/version must be kept.
+      // Digests still referenced by a surviving version-linked asset/version must be kept.
+      // Path-addressed formats may leave old assets without package_version_id;
+      // those unlinked rows are retention targets, not keep-set evidence.
       const prunedDigestList = [...prunedDigests];
       const liveAssets = rowsFromExecute(
         await tx.execute(sql`
           with candidate_digests(digest) as (
             values ${textValueRows(prunedDigestList)}
           )
-          select distinct digest
-          from registry_assets
-          where repository_id = ${repositoryId}
-            and deleted_at is null
-            and digest in (select digest from candidate_digests)
+          select distinct ra.digest
+          from registry_assets ra
+          inner join package_versions pv on pv.id = ra.package_version_id
+          where ra.repository_id = ${repositoryId}
+            and ra.deleted_at is null
+            and pv.deleted_at is null
+            and ra.digest in (select digest from candidate_digests)
         `),
       );
       const liveDigests = new Set(
@@ -254,6 +258,16 @@ export async function applyRetention(repositoryId: string, keepLastN: number): P
 
       const releaseDigests = prunedDigestList.filter((digest) => !liveDigests.has(digest)).sort();
       if (releaseDigests.length > 0) {
+        await tx.execute(sql`
+          with release_digests(digest) as (
+            values ${textValueRows(releaseDigests)}
+          )
+          update registry_assets
+          set deleted_at = ${now}, updated_at = ${now}
+          where repository_id = ${repositoryId}
+            and deleted_at is null
+            and digest in (select digest from release_digests)
+        `);
         await tx.execute(sql`
           with candidate_digests(digest) as (
             values ${textValueRows(releaseDigests)}
