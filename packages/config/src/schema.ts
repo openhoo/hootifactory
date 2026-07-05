@@ -227,6 +227,17 @@ const EnvSchema = z
         message: "REGISTRY_ALLOW_PRIVATE_UPSTREAMS cannot be enabled in production",
       });
     }
+    if (
+      v.NODE_ENV === "production" &&
+      (v.SCANNER_CLI_RUNTIME === "host" || v.SCANNER_CLI_RUNTIME === "auto")
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["SCANNER_CLI_RUNTIME"],
+        message:
+          "SCANNER_CLI_RUNTIME must be docker or disabled in production; host and auto can run scanners without Docker isolation",
+      });
+    }
     if (v.AUTH_OIDC_ENABLED) {
       for (const key of [
         "AUTH_OIDC_ISSUER",

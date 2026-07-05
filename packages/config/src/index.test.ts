@@ -132,6 +132,21 @@ describe("environment auth creation defaults", () => {
     expect(() => loadEnv({ SCANNER_DOCKER_STORAGE_SIZE: "large" })).toThrow();
   });
 
+  test("production rejects scanner runtimes that can execute on the host", () => {
+    expect(() => loadEnv({ ...prodSource, SCANNER_CLI_RUNTIME: "host" })).toThrow(
+      /SCANNER_CLI_RUNTIME must be docker or disabled in production/,
+    );
+    expect(() => loadEnv({ ...prodSource, SCANNER_CLI_RUNTIME: "auto" })).toThrow(
+      /SCANNER_CLI_RUNTIME must be docker or disabled in production/,
+    );
+    expect(loadEnv({ ...prodSource, SCANNER_CLI_RUNTIME: "docker" }).SCANNER_CLI_RUNTIME).toBe(
+      "docker",
+    );
+    expect(loadEnv({ ...prodSource, SCANNER_CLI_RUNTIME: "disabled" }).SCANNER_CLI_RUNTIME).toBe(
+      "disabled",
+    );
+  });
+
   test("plugin allowlists parse to a deduped list or undefined when unset", () => {
     expect(loadEnv({}).SCANNERS).toBeUndefined();
     expect(loadEnv({ SCANNERS: "  " }).SCANNERS).toBeUndefined();
