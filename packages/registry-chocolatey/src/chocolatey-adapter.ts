@@ -41,6 +41,9 @@ type StoredChocolateyVersionRow = Omit<RegistryPackageVersionRow, "metadata"> & 
   metadata: ChocolateyVersionMeta;
 };
 
+const SEARCH_PACKAGE_PAGE_SIZE = 100;
+const MAX_SEARCH_SCANNED_PACKAGES = 1_000;
+
 function parseChocolateyId(id: string): string {
   return parseRegistryInput(ChocolateyIdSchema, id, {
     code: "NAME_INVALID",
@@ -204,25 +207,34 @@ class ChocolateyAdapterState {
   async chocolateySearch(req: Request, ctx: RegistryRequestContext): Promise<Response> {
     const base = this.base(ctx);
     const query = parseChocolateySearchQuery(req.url);
-    const summaries = await ctx.data.packages.list();
-    const byPackage = await this.listVersionsForAll(ctx, summaries);
     const matched: string[] = [];
     let skipped = 0;
-    for (const summary of summaries) {
-      const rows = byPackage.get(summary.id) ?? [];
-      const candidates = query.includePrerelease
-        ? rows
-        : rows.filter((r) => !isPrereleaseChocolateyVersion(r.version));
-      const latest = candidates[candidates.length - 1];
-      if (!latest) continue;
-      // NuGet Search() matches id, title, tags, and description (not just id).
-      if (!searchMatches(query.term, summary.name, latest.metadata)) continue;
-      if (skipped < query.skip) {
-        skipped += 1;
-        continue;
+    let from = 0;
+    let scanned = 0;
+    while (matched.length < query.top && scanned < MAX_SEARCH_SCANNED_PACKAGES) {
+      const size = Math.min(SEARCH_PACKAGE_PAGE_SIZE, MAX_SEARCH_SCANNED_PACKAGES - scanned);
+      const page = await ctx.data.packages.search({ text: "", from, size });
+      if (page.packages.length === 0) break;
+      scanned += page.packages.length;
+      const byPackage = await this.listVersionsForAll(ctx, page.packages);
+      for (const summary of page.packages) {
+        const rows = byPackage.get(summary.id) ?? [];
+        const candidates = query.includePrerelease
+          ? rows
+          : rows.filter((r) => !isPrereleaseChocolateyVersion(r.version));
+        const latest = candidates[candidates.length - 1];
+        if (!latest) continue;
+        // NuGet Search() matches id, title, tags, and description (not just id).
+        if (!searchMatches(query.term, summary.name, latest.metadata)) continue;
+        if (skipped < query.skip) {
+          skipped += 1;
+          continue;
+        }
+        matched.push(buildEntry(base, this.entryInput(rows, latest)));
+        if (matched.length >= query.top) break;
       }
-      if (matched.length >= query.top) break;
-      matched.push(buildEntry(base, this.entryInput(rows, latest)));
+      from += page.packages.length;
+      if (from >= page.total) break;
     }
     return textResponseWithEtag(req, buildFeed(base, matched), feedHeaders());
   }

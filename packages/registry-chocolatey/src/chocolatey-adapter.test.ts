@@ -201,10 +201,17 @@ describe("Chocolatey adapter", () => {
   test("Search() returns the latest stable match per package and excludes prereleases", async () => {
     const adapter = new ChocolateyAdapter();
     const ctx = ctxFor();
-    ctx.data.packages.list = async () => [
+    const summaries = [
       { id: pkg.id, orgId: "org_1", repositoryId: "repo_1", name: "git" },
       { id: "pkg_2", orgId: "org_1", repositoryId: "repo_1", name: "vscode" },
     ];
+    ctx.data.packages.list = async () => {
+      throw new Error("Search() should page package candidates");
+    };
+    ctx.data.packages.search = async ({ text, from, size }) => {
+      expect(text).toBe("");
+      return { packages: summaries.slice(from, from + size), total: summaries.length };
+    };
     ctx.data.versions.listLiveForPackages = async () =>
       new Map([
         [
@@ -251,9 +258,11 @@ describe("Chocolatey adapter", () => {
   test("Search() matches the term against description/tags, not just the id", async () => {
     const adapter = new ChocolateyAdapter();
     const ctx = ctxFor();
-    ctx.data.packages.list = async () => [
-      { id: pkg.id, orgId: "org_1", repositoryId: "repo_1", name: "git" },
-    ];
+    const summaries = [{ id: pkg.id, orgId: "org_1", repositoryId: "repo_1", name: "git" }];
+    ctx.data.packages.search = async ({ from, size }) => ({
+      packages: summaries.slice(from, from + size),
+      total: summaries.length,
+    });
     ctx.data.versions.listLiveForPackages = async () =>
       new Map([
         [
@@ -283,6 +292,42 @@ describe("Chocolatey adapter", () => {
     const body = await res.text();
     // "git" does not contain the term, but its description does → still matched.
     expect(body).toContain("<d:Version>2.43.0</d:Version>");
+  });
+
+  test("Search() caps candidate package scans before loading an entire large repository", async () => {
+    const adapter = new ChocolateyAdapter();
+    const ctx = ctxFor();
+    const summaries = Array.from({ length: 1_100 }, (_, i) => ({
+      id: `pkg_${i}`,
+      orgId: "org_1",
+      repositoryId: "repo_1",
+      name: `package-${i}`,
+    }));
+    const searchOffsets: number[] = [];
+    let versionBatchTotal = 0;
+    ctx.data.packages.search = async ({ from, size }) => {
+      searchOffsets.push(from);
+      return { packages: summaries.slice(from, from + size), total: summaries.length };
+    };
+    ctx.data.versions.listLiveForPackages = async (pkgs) => {
+      versionBatchTotal += pkgs.length;
+      return new Map();
+    };
+
+    const res = await adapter.handle(
+      match(
+        { method: "GET", pattern: "/api/v2/Search()", handlerId: "search", searchable: true },
+        {},
+        "/api/v2/Search()",
+      ),
+      new Request("https://registry.test/chocolatey/private/api/v2/Search()?searchTerm='absent'"),
+      ctx,
+    );
+
+    expect(res.status).toBe(200);
+    expect(searchOffsets).toEqual([0, 100, 200, 300, 400, 500, 600, 700, 800, 900]);
+    expect(versionBatchTotal).toBe(1_000);
+    expect(await res.text()).not.toContain("<entry");
   });
 
   test("download resolves the stored nupkg digest and streams the blob", async () => {
