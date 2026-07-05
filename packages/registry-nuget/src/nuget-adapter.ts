@@ -76,6 +76,16 @@ function parseNugetVersionInput(version: string): string {
   });
 }
 
+function canonicalNugetArtifactRef(
+  id: string | undefined,
+  version: string | undefined,
+): string | null {
+  if (!id || !version) return null;
+  const normalizedVersion = normalizeNugetVersion(version);
+  if (!normalizedVersion) return null;
+  return `${id.toLowerCase()}.${normalizedVersion}.nupkg`;
+}
+
 function registrationFingerprint(rows: RegistryPackageVersionFingerprintRow[]): string {
   return rows.map((row) => `${row.version}\0${row.updatedAt.getTime()}`).join("\n");
 }
@@ -469,7 +479,7 @@ const nugetDefinition = registryAdapter("nuget")
         param: "file",
         normalize: (file, { params }) => (params.id && params.version ? file : null),
         packageName: ({ params }) => params.id?.toLowerCase(),
-        artifactRef: (_file, { params }) => `${params.id?.toLowerCase()}.${params.version}.nupkg`,
+        artifactRef: (_file, { params }) => canonicalNugetArtifactRef(params.id, params.version),
       }),
       p.packageRule({ param: "id", normalize: (id) => id.toLowerCase() }),
     ]),

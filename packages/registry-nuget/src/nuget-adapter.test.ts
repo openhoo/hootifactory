@@ -285,17 +285,32 @@ describe("NuGet adapter registration leaf", () => {
 });
 
 describe("NuGet adapter download", () => {
-  function downloadMatch(file: string): RouteMatch {
+  function downloadMatch(file: string, version = "1.0.0"): RouteMatch {
     return {
       entry: {
         method: "GET",
         pattern: "/v3-flatcontainer/:id/:version/:file",
         handlerId: "download",
       },
-      params: { id: "Hoot.Lib", version: "1.0.0", file },
-      path: `/v3-flatcontainer/hoot.lib/1.0.0/${file}`,
+      params: { id: "Hoot.Lib", version, file },
+      path: `/v3-flatcontainer/hoot.lib/${version}/${file}`,
     };
   }
+
+  test("scopes artifact permission to the canonical served version", () => {
+    const adapter = new NugetAdapter();
+    expect(
+      adapter.requiredPermission("GET", downloadMatch("hoot.lib.1.0.0.nupkg", "1.0.0.0")),
+    ).toEqual({
+      action: "read",
+      repositoryName: undefined,
+      resource: {
+        type: "artifact",
+        packageName: "hoot.lib",
+        artifactRef: "hoot.lib.1.0.0.nupkg",
+      },
+    });
+  });
 
   test("serves the stored nupkg blob", async () => {
     const adapter = new NugetAdapter();
