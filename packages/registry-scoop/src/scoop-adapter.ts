@@ -7,6 +7,8 @@ import {
   type RegistryRouteParamSpec,
   registryAdapter,
   serveRegistryBlob,
+  textEtag,
+  textResponseWithEtag,
 } from "@hootifactory/registry";
 import { handleScoopPublish, scoopBlobScope } from "./scoop-publish-lifecycle";
 import {
@@ -36,6 +38,14 @@ const versionParam: RegistryRouteParamSpec = {
   message: "invalid Scoop version",
 };
 
+const INDEX_CACHE_MAX_ENTRIES = 64;
+
+interface CachedIndex {
+  body: string;
+  etag: string;
+  headers: Record<string, string>;
+}
+
 /**
  * Scoop bucket. A repo's mount URL is added as a `scoop bucket`, and clients then
  * fetch JSON app manifests (`<app>.json`) plus a convenience `index.json`. Publish
@@ -43,8 +53,13 @@ const versionParam: RegistryRouteParamSpec = {
  * accept a `PUT /<app>` of the manifest + artifact and host the blob ourselves.
  */
 class ScoopAdapterState {
+  private readonly indexCache = new Map<string, CachedIndex>();
+
   /** `GET /index.json` — `{<app>: {version}}` over live packages + their latest version. */
   async index(req: Request, ctx: RegistryRequestContext): Promise<Response> {
+    const cached = this.indexCache.get(ctx.repo.id);
+    if (cached) return textResponseWithEtag(req, cached.body, cached.headers, cached.etag);
+
     const names = await ctx.data.packages.listNames();
     const index: Record<string, { version: string }> = {};
     // Codepoint ordering (not locale-sensitive `localeCompare`) so the ETag is
@@ -57,7 +72,24 @@ class ScoopAdapterState {
       const latest = await this.latestMeta(ctx, pkg);
       if (latest) index[name] = { version: latest.version };
     }
-    return jsonResponseWithEtag(req, index);
+    const body = JSON.stringify(index) ?? "null";
+    const headers = { "content-type": "application/json; charset=utf-8" };
+    const etag = textEtag(body);
+    this.rememberIndex(ctx.repo.id, { body, etag, headers });
+    return textResponseWithEtag(req, body, headers, etag);
+  }
+
+  private clearIndexCache(ctx: RegistryRequestContext): void {
+    this.indexCache.delete(ctx.repo.id);
+  }
+
+  private rememberIndex(key: string, value: CachedIndex): void {
+    this.indexCache.set(key, value);
+    while (this.indexCache.size > INDEX_CACHE_MAX_ENTRIES) {
+      const oldest = this.indexCache.keys().next().value;
+      if (!oldest) break;
+      this.indexCache.delete(oldest);
+    }
   }
 
   /** `GET /<app>.json` — the app manifest assembled from the latest live version. */
@@ -98,7 +130,9 @@ class ScoopAdapterState {
   }
 
   async publish(app: string, req: Request, ctx: RegistryRequestContext): Promise<Response> {
-    return handleScoopPublish(app, req, ctx);
+    const response = await handleScoopPublish(app, req, ctx);
+    if (response.status === 201) this.clearIndexCache(ctx);
+    return response;
   }
 
   /** Latest live version's stored metadata (versions ordered by creation). */

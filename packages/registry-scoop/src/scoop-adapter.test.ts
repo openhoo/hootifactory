@@ -118,14 +118,21 @@ describe("Scoop adapter", () => {
 
   test("GET /index.json lists apps with their latest version, ordered + cacheable", async () => {
     const ctx = scoopContext();
-    ctx.data.packages.listNames = async () => [{ name: "demo" }, { name: "alpha" }];
+    let listNamesCalls = 0;
+    let listLiveCalls = 0;
+    ctx.data.packages.listNames = async () => {
+      listNamesCalls += 1;
+      return [{ name: "demo" }, { name: "alpha" }];
+    };
     ctx.data.packages.findByName = async (name) => pkgRow(name);
     ctx.data.versions.listLive = async (row, opts) => {
+      listLiveCalls += 1;
       expect(opts).toEqual({ orderByCreated: "desc" });
       return [versionRow({ ...storedMeta, version: row.name === "alpha" ? "9.9.9" : "1.2.3" })];
     };
 
-    const res = await new ScoopAdapter().handle(
+    const adapter = new ScoopAdapter();
+    const res = await adapter.handle(
       {
         entry: { method: "GET", pattern: "/index.json", handlerId: "index" },
         params: {},
@@ -143,7 +150,13 @@ describe("Scoop adapter", () => {
     );
 
     if (!etag) throw new Error("expected ETag");
-    const cached = await new ScoopAdapter().handle(
+    ctx.data.packages.listNames = async () => {
+      throw new Error("cached index should not list package names");
+    };
+    ctx.data.versions.listLive = async () => {
+      throw new Error("cached index should not list versions");
+    };
+    const cached = await adapter.handle(
       {
         entry: { method: "GET", pattern: "/index.json", handlerId: "index" },
         params: {},
@@ -153,6 +166,8 @@ describe("Scoop adapter", () => {
       ctx,
     );
     expect(cached.status).toBe(304);
+    expect(listNamesCalls).toBe(1);
+    expect(listLiveCalls).toBe(2);
   });
 
   test("GET /<app>.json assembles the manifest with a hosted url + computed hash", async () => {
@@ -387,6 +402,74 @@ describe("Scoop adapter", () => {
       sha256: HEX,
       filename: "demo-1.2.3.zip",
     });
+  });
+
+  test("PUT /<app> invalidates the cached index", async () => {
+    const ctx = scoopContext();
+    const adapter = new ScoopAdapter();
+    ctx.data.packages.listNames = async () => [];
+    const beforePublish = await adapter.handle(
+      {
+        entry: { method: "GET", pattern: "/index.json", handlerId: "index" },
+        params: {},
+        path: "/index.json",
+      },
+      new Request("https://registry.test/index.json"),
+      ctx,
+    );
+    expect(await beforePublish.json()).toEqual({});
+
+    let committedMetadata: Record<string, unknown> | undefined;
+    ctx.data.packages.findOrCreate = async ({ name }) => pkgRow(name);
+    ctx.data.versions.exists = async () => false;
+    ctx.data.content.storeBlobWithRef = async (): Promise<RegistryStoredBlob> => ({
+      digest: DIGEST,
+      size: 4,
+      deduped: false,
+      refCreated: true,
+      blobRefId: "ref_1",
+    });
+    ctx.data.versions.commitOrReleaseBlob = async (input) => {
+      committedMetadata = input.metadata;
+      return { versionId: "ver_1" };
+    };
+    ctx.data.packages.listNames = async () => [{ name: "demo" }];
+    ctx.data.packages.findByName = async () => pkgRow("demo");
+    ctx.data.versions.listLive = async () =>
+      committedMetadata ? [versionRow(committedMetadata)] : [];
+
+    const body = buildMultipartBody("BOUND", [
+      {
+        name: "manifest",
+        data: new TextEncoder().encode(JSON.stringify({ version: "1.2.3" })),
+      },
+      { name: "artifact", filename: "demo-1.2.3.zip", data: new Uint8Array([1, 2, 3, 4]) },
+    ]);
+    const publishRes = await adapter.handle(
+      {
+        entry: { method: "PUT", pattern: "/:app", handlerId: "publish" },
+        params: { app: "demo" },
+        path: "/demo",
+      },
+      new Request("https://registry.test/demo", {
+        method: "PUT",
+        headers: { "content-type": "multipart/form-data; boundary=BOUND" },
+        body,
+      }),
+      ctx,
+    );
+    expect(publishRes.status).toBe(201);
+
+    const afterPublish = await adapter.handle(
+      {
+        entry: { method: "GET", pattern: "/index.json", handlerId: "index" },
+        params: {},
+        path: "/index.json",
+      },
+      new Request("https://registry.test/index.json"),
+      ctx,
+    );
+    expect(await afterPublish.json()).toEqual({ demo: { version: "1.2.3" } });
   });
 
   test("PUT /<app> returns 409 when the version already exists", async () => {
