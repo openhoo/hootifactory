@@ -4320,8 +4320,8 @@
         }
       },
       "indexes": {
-        "registry_assets_repo_role_scope_digest_uq": {
-          "name": "registry_assets_repo_role_scope_digest_uq",
+        "registry_assets_repo_role_scope_uq": {
+          "name": "registry_assets_repo_role_scope_uq",
           "columns": [
             {
               "expression": "repository_id",
@@ -4337,12 +4337,6 @@
             },
             {
               "expression": "scope",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "digest",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

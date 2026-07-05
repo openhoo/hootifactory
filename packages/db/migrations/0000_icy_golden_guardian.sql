@@ -582,7 +582,7 @@ CREATE INDEX "content_manifests_subject_idx" ON "content_manifests" USING btree 
 CREATE UNIQUE INDEX "content_tags_pkg_tag_uq" ON "content_tags" USING btree ("package_id","tag");--> statement-breakpoint
 CREATE INDEX "content_tags_repo_idx" ON "content_tags" USING btree ("repository_id");--> statement-breakpoint
 CREATE INDEX "content_tags_manifest_idx" ON "content_tags" USING btree ("manifest_id");--> statement-breakpoint
-CREATE UNIQUE INDEX "registry_assets_repo_role_scope_digest_uq" ON "registry_assets" USING btree ("repository_id","role","scope","digest");--> statement-breakpoint
+CREATE UNIQUE INDEX "registry_assets_repo_role_scope_uq" ON "registry_assets" USING btree ("repository_id","role","scope");--> statement-breakpoint
 CREATE INDEX "registry_assets_org_idx" ON "registry_assets" USING btree ("org_id");--> statement-breakpoint
 CREATE INDEX "registry_assets_repo_idx" ON "registry_assets" USING btree ("repository_id");--> statement-breakpoint
 CREATE INDEX "registry_assets_package_idx" ON "registry_assets" USING btree ("package_id");--> statement-breakpoint

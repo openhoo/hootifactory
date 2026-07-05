@@ -124,12 +124,7 @@ export const registryAssets = pgTable(
     ...timestamps(),
   },
   (t) => [
-    uniqueIndex("registry_assets_repo_role_scope_digest_uq").on(
-      t.repositoryId,
-      t.role,
-      t.scope,
-      t.digest,
-    ),
+    uniqueIndex("registry_assets_repo_role_scope_uq").on(t.repositoryId, t.role, t.scope),
     index("registry_assets_org_idx").on(t.orgId),
     index("registry_assets_repo_idx").on(t.repositoryId),
     index("registry_assets_package_idx").on(t.packageId),

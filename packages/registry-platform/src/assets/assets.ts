@@ -31,13 +31,9 @@ export async function upsertRegistryAsset(
       deletedAt: null,
     })
     .onConflictDoUpdate({
-      target: [
-        registryAssets.repositoryId,
-        registryAssets.role,
-        registryAssets.scope,
-        registryAssets.digest,
-      ],
+      target: [registryAssets.repositoryId, registryAssets.role, registryAssets.scope],
       set: {
+        digest: input.digest,
         packageId: input.package?.id ?? null,
         packageVersionId: input.packageVersion?.id ?? null,
         blobRefId: input.blobRefId ?? null,

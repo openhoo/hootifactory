@@ -87,6 +87,12 @@ describe("registry asset writes", () => {
       expect(calls.map((c) => c.op)).toContain("insert");
       expect(calls.map((c) => c.op)).toContain("onConflictDoUpdate");
       expect(calls.map((c) => c.op)).toContain("returning");
+      const conflict = calls.find((c) => c.op === "onConflictDoUpdate")?.args[0] as
+        | { target?: unknown[]; set?: Record<string, unknown> }
+        | undefined;
+      expect(conflict?.target).toHaveLength(3);
+      expect(conflict?.target).not.toContain(real.registryAssets.digest);
+      expect(conflict?.set).toHaveProperty("digest", "sha256:abc");
       return result;
     });
     expect(row as unknown).toEqual({ id: "asset_1", role: "npm_tarball" });
