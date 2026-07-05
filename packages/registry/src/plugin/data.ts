@@ -296,7 +296,7 @@ export interface RegistryDataService {
     listNames(pkg: RegistryPackageHandle): Promise<RegistryPackageVersionNameRow[]>;
     listLive(
       pkg: RegistryPackageHandle,
-      opts?: { orderByCreated?: "asc" | "desc" },
+      opts?: { orderByCreated?: "asc" | "desc"; limit?: number },
     ): Promise<RegistryPackageVersionRow[]>;
     listLiveForPackages(
       pkgs: RegistryPackageHandle[],

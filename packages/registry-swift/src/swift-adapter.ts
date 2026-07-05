@@ -27,6 +27,7 @@ const CONTENT_VERSION = "1";
 // value, and the protocol version is carried by the `Content-Version` header.
 const JSON_CONTENT_TYPE = "application/json";
 const MANIFEST_CONTENT_TYPE = "text/x-swift";
+const IDENTIFIER_VERSION_METADATA_LIMIT = 32;
 
 /** Stamp the SE-0292 `Content-Version` header onto every response. */
 function withContentVersion(res: Response): Response {
@@ -242,14 +243,11 @@ class SwiftAdapterState {
   async identifiers(req: Request, ctx: RegistryRequestContext): Promise<Response> {
     const url = new URL(req.url).searchParams.get("url");
     if (!url) return this.problem(400, "missing url query parameter");
-    const rows = await ctx.data.packages.list();
-    const identifiers: string[] = [];
-    for (const row of rows) {
-      const meta = await this.matchesRepositoryUrl(ctx, row, url);
-      if (meta) identifiers.push(row.name);
-    }
-    if (identifiers.length === 0) throw Errors.notFound();
-    return new Response(JSON.stringify({ identifiers }), {
+    const identity = swiftPackageIdentityFromRepositoryUrl(url);
+    if (!identity) throw Errors.notFound();
+    const row = await ctx.data.packages.findByName(identity);
+    if (!row || !(await this.matchesRepositoryUrl(ctx, row, url))) throw Errors.notFound();
+    return new Response(JSON.stringify({ identifiers: [row.name] }), {
       headers: { "content-type": JSON_CONTENT_TYPE },
     });
   }
@@ -259,7 +257,10 @@ class SwiftAdapterState {
     row: { id: string; orgId: string; repositoryId: string; name: string },
     url: string,
   ): Promise<boolean> {
-    const versions = await ctx.data.versions.listLive(row, { orderByCreated: "desc" });
+    const versions = await ctx.data.versions.listLive(row, {
+      orderByCreated: "desc",
+      limit: IDENTIFIER_VERSION_METADATA_LIMIT,
+    });
     for (const version of versions) {
       const client = readSwiftClientMetadata(version.metadata);
       const repoURL = (client.repositoryURLs ?? client.repositoryURL) as unknown;

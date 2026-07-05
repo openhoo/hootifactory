@@ -370,10 +370,17 @@ describe("Swift adapter handlers", () => {
 
   test("maps a repository url to identifiers", async () => {
     const ctx = ctxWithPackage();
-    ctx.data.packages.list = async () => [
-      { id: pkg.id, orgId: pkg.orgId, repositoryId: pkg.repositoryId, name: pkg.name },
-    ];
-    ctx.data.versions.listLive = async () => [versionRow(storedMeta)];
+    ctx.data.packages.list = async () => {
+      throw new Error("identifiers should not scan every package");
+    };
+    ctx.data.packages.findByName = async (name) => {
+      expect(name).toBe("mona.linkedlist");
+      return pkg;
+    };
+    ctx.data.versions.listLive = async (_row, opts) => {
+      expect(opts).toEqual({ orderByCreated: "desc", limit: 32 });
+      return [versionRow(storedMeta)];
+    };
 
     const match = {
       entry: { method: "GET", pattern: "/identifiers", handlerId: "identifiers" },
@@ -393,9 +400,10 @@ describe("Swift adapter handlers", () => {
 
   test("does not trust a package claiming another repository url", async () => {
     const ctx = ctxWithPackage();
-    ctx.data.packages.list = async () => [
-      { id: "pkg-evil", orgId: pkg.orgId, repositoryId: pkg.repositoryId, name: "evil.pkg" },
-    ];
+    ctx.data.packages.findByName = async (name) => {
+      expect(name).toBe("mona.linkedlist");
+      return { ...pkg, id: "pkg-evil", name: "evil.pkg" };
+    };
     ctx.data.versions.listLive = async () => [versionRow(storedMeta)];
 
     const match = {
@@ -415,7 +423,13 @@ describe("Swift adapter handlers", () => {
 
   test("returns a problem+json 404 when no package matches a repository url", async () => {
     const ctx = ctxWithPackage();
-    ctx.data.packages.list = async () => [];
+    ctx.data.packages.list = async () => {
+      throw new Error("identifiers should not scan every package");
+    };
+    ctx.data.packages.findByName = async (name) => {
+      expect(name).toBe("example.none");
+      return null;
+    };
 
     const match = {
       entry: { method: "GET", pattern: "/identifiers", handlerId: "identifiers" },

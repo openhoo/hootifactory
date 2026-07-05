@@ -183,7 +183,7 @@ export async function searchRepositoryPackages(
 
 export function listLivePackageVersions(
   packageId: string,
-  opts: { orderByCreated?: "asc" | "desc" } = {},
+  opts: { orderByCreated?: "asc" | "desc"; limit?: number } = {},
 ): Promise<PackageVersionReadRow[]> {
   const query = db
     .select()
@@ -197,9 +197,11 @@ export function listLivePackageVersions(
   // verbatim, so a non-total order makes the response bytes non-deterministic and
   // flakes the gzip-vs-identity byte-equality check. Index-backed by
   // package_versions_live_created_idx (packageId, createdAt, id).
-  if (opts.orderByCreated === "desc")
-    return query.orderBy(desc(packageVersions.createdAt), desc(packageVersions.id));
-  return query.orderBy(asc(packageVersions.createdAt), asc(packageVersions.id));
+  const ordered =
+    opts.orderByCreated === "desc"
+      ? query.orderBy(desc(packageVersions.createdAt), desc(packageVersions.id))
+      : query.orderBy(asc(packageVersions.createdAt), asc(packageVersions.id));
+  return opts.limit === undefined ? ordered : ordered.limit(opts.limit);
 }
 
 export async function listLivePackageVersionsForPackages(
