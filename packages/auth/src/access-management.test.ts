@@ -165,7 +165,7 @@ describe("updateUserProfile", () => {
   test("returns null when the user does not exist", async () => {
     await withFakeDb(db, async (fake) => {
       fake.queue([]);
-      expect(await updateUserProfile("nope", { email: "a@b.c" })).toBeNull();
+      expect(await updateUserProfile("nope", { username: "alice" })).toBeNull();
     });
   });
 });

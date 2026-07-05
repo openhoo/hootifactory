@@ -76,13 +76,12 @@ export async function createAdminUser(input: {
 
 export async function updateUserProfile(
   userId: string,
-  input: { username?: string; email?: string; displayName?: string | null },
+  input: { username?: string; displayName?: string | null },
 ): Promise<UserRow | null> {
   const [user] = await db
     .update(users)
     .set({
       ...input,
-      ...(input.email !== undefined ? { email: input.email.toLowerCase() } : {}),
       updatedAt: new Date(),
     })
     .where(eq(users.id, userId))

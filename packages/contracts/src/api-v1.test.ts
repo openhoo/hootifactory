@@ -69,6 +69,7 @@ import {
   V1TokenSecretDataSchema,
   V1TokenSecretResponseSchema,
   V1TokenTypeSchema,
+  V1UpdateUserRequestSchema,
   V1UuidSchema,
   V1VisibilitySchema,
   V1WireTimestampSchema,
@@ -128,6 +129,17 @@ describe("api-v1 pagination", () => {
       total: 3,
     });
     expect(V1PaginationMetaSchema.safeParse({ limit: 0, offset: 0, total: 0 }).success).toBe(false);
+  });
+});
+
+describe("api-v1 user update schema", () => {
+  test("does not accept email changes through generic user profile updates", () => {
+    expect(V1UpdateUserRequestSchema.parse({ displayName: "Alice" })).toEqual({
+      displayName: "Alice",
+    });
+    expect(V1UpdateUserRequestSchema.safeParse({ email: "attacker@example.test" }).success).toBe(
+      false,
+    );
   });
 });
 

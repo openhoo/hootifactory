@@ -136,3 +136,39 @@ describe("api v1 user activation routes", () => {
     expect(setUserActiveInput).toBe(false);
   }, 10_000);
 });
+
+describe("api v1 user update routes", () => {
+  afterEach(() => mock.restore());
+
+  test("rejects email changes before updating a user profile", async () => {
+    const realAuth = await import("@hootifactory/auth");
+    let updateUserProfileCalled = false;
+    await mock.module("@hootifactory/auth", () => ({
+      ...realAuth,
+      authorizePermission: async () => ({ allowed: true }),
+      updateUserProfile: async () => {
+        updateUserProfileCalled = true;
+        return null;
+      },
+    }));
+
+    const { registerApiV1AccessManagementRoutes } = await import(
+      "./api-v1-access-management-routes"
+    );
+    const app = new Hono<AppEnv>();
+    app.use("*", async (c, next) => {
+      c.set("principal", { kind: "user", userId: "admin", username: "admin" });
+      await next();
+    });
+    registerApiV1AccessManagementRoutes(app);
+
+    const res = await app.request(`/users/${USER_ID}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "attacker@example.test" }),
+    });
+
+    expect(res.status).toBe(400);
+    expect(updateUserProfileCalled).toBe(false);
+  }, 10_000);
+});

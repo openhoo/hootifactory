@@ -30,7 +30,6 @@ export const V1CreateUserRequestSchema = z
 export const V1UpdateUserRequestSchema = z
   .strictObject({
     username: z.string().trim().min(1).max(128).optional(),
-    email: z.string().trim().max(320).pipe(z.email()).optional(),
     displayName: z.string().trim().min(1).max(256).nullable().optional(),
   })
   .describe("Admin user update request.");
