@@ -1,7 +1,6 @@
 import {
   computeDigest,
   inheritUrlCredentials,
-  mapWithBoundedConcurrency,
   type RegistryRequestContext,
   safeFetch,
   safeJsonParse,
@@ -18,14 +17,16 @@ import {
 import { chefBlobScope } from "./chef-publish-lifecycle";
 import { buildChefVersionMeta } from "./chef-validation";
 
-const CHEF_PROXY_MIRROR_CONCURRENCY = 4;
 const TARBALL_MEDIA_TYPE = "application/gzip";
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_PROXY_REFRESH_VERSION_DETAILS = 64;
+const MAX_PROXY_REFRESH_NEW_VERSIONS = 16;
+const MAX_PROXY_REFRESH_TARBALL_BYTES = 64 * 1024 * 1024;
 
 /**
- * Pull-through: mirror an upstream Supermarket cookbook (all versions) into this
- * proxy repo's CAS. Returns true when at least the cookbook listing was fetched
- * and the package row exists so a local read can now succeed.
+ * Pull-through: mirror a bounded prefix of an upstream Supermarket cookbook into
+ * this proxy repo's CAS. Returns true when at least the cookbook listing was
+ * fetched and the package row exists so a local read can now succeed.
  */
 export async function handleChefProxyIngest(
   cookbookName: string,
@@ -48,58 +49,60 @@ export async function handleChefProxyIngest(
     pkg ? (await ctx.data.versions.listLive(pkg)).map((row) => row.version) : [],
   );
 
-  await mapWithBoundedConcurrency(
-    parsed.versions,
-    CHEF_PROXY_MIRROR_CONCURRENCY,
-    async (versionUrl) => {
-      if (!isChefUrlOnUpstreamHost(versionUrl, upstreamHost)) return;
-      // Same-host version/tarball fetches reuse the upstream base's credentials
-      // (stored metadata keeps the original upstream URLs).
-      const detail = parseChefUpstreamVersion(
-        await fetchJson(inheritUrlCredentials(versionUrl, upstreamBase), upstreamHost, ctx),
-      );
-      if (!detail) return;
-      if (existingVersions.has(detail.version)) return;
+  let mirroredVersions = 0;
+  let remainingTarballBytes = Math.min(ctx.limits.maxUploadBytes, MAX_PROXY_REFRESH_TARBALL_BYTES);
+  for (const versionUrl of parsed.versions.slice(0, MAX_PROXY_REFRESH_VERSION_DETAILS)) {
+    if (mirroredVersions >= MAX_PROXY_REFRESH_NEW_VERSIONS || remainingTarballBytes <= 0) break;
+    if (!isChefUrlOnUpstreamHost(versionUrl, upstreamHost)) continue;
+    // Same-host version/tarball fetches reuse the upstream base's credentials
+    // (stored metadata keeps the original upstream URLs).
+    const detail = parseChefUpstreamVersion(
+      await fetchJson(inheritUrlCredentials(versionUrl, upstreamBase), upstreamHost, ctx),
+    );
+    if (!detail) continue;
+    if (existingVersions.has(detail.version)) continue;
 
-      const tarball = await fetchTarball(
-        inheritUrlCredentials(detail.file, upstreamBase),
-        upstreamHost,
-        ctx,
-      );
-      if (!tarball) return;
+    const tarball = await fetchTarball(
+      inheritUrlCredentials(detail.file, upstreamBase),
+      upstreamHost,
+      ctx,
+      remainingTarballBytes,
+    );
+    if (!tarball) continue;
 
-      pkg ??= await ctx.data.packages.findOrCreate({ name: cookbookName });
-      const scope = chefBlobScope(cookbookName, detail.version);
-      // Storage hashes with sha256, so the locally computed digest is exactly the
-      // digest the stored blob ref resolves against in the download route.
-      const digest = computeDigest(tarball);
-      const { stored } = await ctx.data.versions.upsertWithBlobRef({
-        package: pkg,
+    pkg ??= await ctx.data.packages.findOrCreate({ name: cookbookName });
+    const scope = chefBlobScope(cookbookName, detail.version);
+    // Storage hashes with sha256, so the locally computed digest is exactly the
+    // digest the stored blob ref resolves against in the download route.
+    const digest = computeDigest(tarball);
+    const { stored } = await ctx.data.versions.upsertWithBlobRef({
+      package: pkg,
+      version: detail.version,
+      metadata: buildUpstreamVersionMeta(detail, parsed, digest),
+      sizeBytes: tarball.length,
+      scan: {
+        name: cookbookName,
         version: detail.version,
-        metadata: buildUpstreamVersionMeta(detail, parsed, digest),
-        sizeBytes: tarball.length,
-        scan: {
-          name: cookbookName,
-          version: detail.version,
-          mediaType: TARBALL_MEDIA_TYPE,
-        },
-        blob: {
-          data: tarball,
-          kind: "chef_cookbook",
+        mediaType: TARBALL_MEDIA_TYPE,
+      },
+      blob: {
+        data: tarball,
+        kind: "chef_cookbook",
+        scope,
+        mediaType: TARBALL_MEDIA_TYPE,
+        asset: {
+          role: "chef_cookbook",
           scope,
+          path: `${cookbookName}-${detail.version}.tar.gz`,
           mediaType: TARBALL_MEDIA_TYPE,
-          asset: {
-            role: "chef_cookbook",
-            scope,
-            path: `${cookbookName}-${detail.version}.tar.gz`,
-            mediaType: TARBALL_MEDIA_TYPE,
-            metadata: { cookbook: cookbookName, version: detail.version, upstream: detail.file },
-          },
+          metadata: { cookbook: cookbookName, version: detail.version, upstream: detail.file },
         },
-      });
-      if (stored.digest !== digest) throw new Error("stored chef tarball digest mismatch");
-    },
-  );
+      },
+    });
+    if (stored.digest !== digest) throw new Error("stored chef tarball digest mismatch");
+    mirroredVersions += 1;
+    remainingTarballBytes -= tarball.length;
+  }
 
   return Boolean(pkg);
 }
@@ -153,6 +156,7 @@ async function fetchTarball(
   url: string,
   upstreamHost: string,
   ctx: RegistryRequestContext,
+  maxBytes: number,
 ): Promise<Uint8Array | null> {
   if (!isChefUrlOnUpstreamHost(url, upstreamHost)) return null;
   const res = await safeFetch(url, {
@@ -160,7 +164,7 @@ async function fetchTarball(
     enforcePublicNetwork: ctx.limits.enforcePublicNetwork,
   }).catch(() => null);
   if (!res?.ok) return null;
-  const bytes = await readCappedBody(res, ctx.limits.maxUploadBytes);
+  const bytes = await readCappedBody(res, maxBytes);
   if (!bytes || bytes.length === 0) return null;
   return bytes;
 }

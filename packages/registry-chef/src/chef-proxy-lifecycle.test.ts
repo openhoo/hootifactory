@@ -213,6 +213,59 @@ describe("chef proxy ingest lifecycle", () => {
     expect(upserts).toHaveLength(0);
   });
 
+  test("caps how many new upstream versions one read-triggered refresh mirrors", async () => {
+    const { ctx, upserts } = ingestContext();
+    const routes = new Map<string, () => Response>();
+    const versionUrls = Array.from(
+      { length: 20 },
+      (_, index) => `${UPSTREAM}/api/v1/cookbooks/nginx/versions/1_0_${index}`,
+    );
+    routes.set(`${UPSTREAM}/api/v1/cookbooks/nginx`, () =>
+      jsonResponse({ name: "nginx", versions: versionUrls }),
+    );
+    for (const [index, versionUrl] of versionUrls.entries()) {
+      const fileUrl = `${UPSTREAM}/nginx-1.0.${index}.tar.gz`;
+      routes.set(versionUrl, () =>
+        index >= 16
+          ? (() => {
+              throw new Error("version cap exceeded");
+            })()
+          : jsonResponse({ version: `1.0.${index}`, file: fileUrl }),
+      );
+      routes.set(fileUrl, () => tarballResponse(TARBALL));
+    }
+    restore = stubFetch(routes);
+
+    const ok = await handleChefProxyIngest("nginx", UPSTREAM, ctx);
+    expect(ok).toBe(true);
+    expect(upserts.map((entry) => entry.version)).toEqual(
+      Array.from({ length: 16 }, (_, index) => `1.0.${index}`),
+    );
+  });
+
+  test("caps aggregate tarball bytes per read-triggered refresh", async () => {
+    const { ctx, upserts } = ingestContext();
+    ctx.limits = { ...ctx.limits, maxUploadBytes: 6 };
+    const versionOneUrl = `${UPSTREAM}/api/v1/cookbooks/nginx/versions/1_0_0`;
+    const versionTwoUrl = `${UPSTREAM}/api/v1/cookbooks/nginx/versions/1_0_1`;
+    restore = stubFetch(
+      new Map([
+        [
+          `${UPSTREAM}/api/v1/cookbooks/nginx`,
+          () => jsonResponse({ name: "nginx", versions: [versionOneUrl, versionTwoUrl] }),
+        ],
+        [versionOneUrl, () => jsonResponse({ version: "1.0.0", file: `${UPSTREAM}/one.tgz` })],
+        [versionTwoUrl, () => jsonResponse({ version: "1.0.1", file: `${UPSTREAM}/two.tgz` })],
+        [`${UPSTREAM}/one.tgz`, () => tarballResponse(TARBALL)],
+        [`${UPSTREAM}/two.tgz`, () => tarballResponse(TARBALL)],
+      ]),
+    );
+
+    const ok = await handleChefProxyIngest("nginx", UPSTREAM, ctx);
+    expect(ok).toBe(true);
+    expect(upserts.map((entry) => entry.version)).toEqual(["1.0.0"]);
+  });
+
   test("skips a tarball whose declared content-length exceeds the upload cap", async () => {
     const { ctx, upserts } = ingestContext();
     ctx.limits = { ...ctx.limits, maxUploadBytes: 8 };
