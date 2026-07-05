@@ -243,6 +243,10 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       if (!params.ok) return params.response;
       const body = await validateJsonV1(c, V1SetUserActiveRequestSchema, "invalid user request");
       if (!body.ok) return body.response;
+      if (body.data.active) {
+        const grantDenied = await requirePermission(c, "permission.grant", { type: "system" });
+        if (grantDenied) return grantDenied;
+      }
       const user = await setUserActive(params.data.userId, body.data.active);
       if (!user) return errorResponse(c, 404, "NOT_FOUND", "user not found");
       audit(c, {

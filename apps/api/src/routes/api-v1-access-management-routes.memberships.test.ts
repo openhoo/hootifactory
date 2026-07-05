@@ -43,3 +43,96 @@ describe("api v1 organization membership routes", () => {
     expect(addOrgMemberCalled).toBe(false);
   }, 10_000);
 });
+
+describe("api v1 user activation routes", () => {
+  afterEach(() => mock.restore());
+
+  test("reactivation requires grant authority before restoring snapshotted access", async () => {
+    const realAuth = await import("@hootifactory/auth");
+    const checkedPermissions: string[] = [];
+    let setUserActiveCalled = false;
+    await mock.module("@hootifactory/auth", () => ({
+      ...realAuth,
+      authorizePermission: async (_principal: unknown, permission: string) => {
+        checkedPermissions.push(permission);
+        return permission === "permission.grant"
+          ? {
+              allowed: false,
+              code: "insufficient_scope",
+              reason: "permission 'permission.grant' is required",
+            }
+          : { allowed: true };
+      },
+      setUserActive: async () => {
+        setUserActiveCalled = true;
+        return { id: USER_ID, isActive: true };
+      },
+    }));
+
+    const { registerApiV1AccessManagementRoutes } = await import(
+      "./api-v1-access-management-routes"
+    );
+    const app = new Hono<AppEnv>();
+    app.use("*", async (c, next) => {
+      c.set("principal", { kind: "user", userId: "admin", username: "admin" });
+      await next();
+    });
+    registerApiV1AccessManagementRoutes(app);
+
+    const res = await app.request(`/users/${USER_ID}/active`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ active: true }),
+    });
+
+    expect(res.status).toBe(403);
+    expect(checkedPermissions).toEqual(["user.deactivate", "permission.grant"]);
+    expect(setUserActiveCalled).toBe(false);
+  }, 10_000);
+
+  test("deactivation still requires only user deactivation authority", async () => {
+    const realAuth = await import("@hootifactory/auth");
+    const checkedPermissions: string[] = [];
+    let setUserActiveInput: boolean | undefined;
+    await mock.module("@hootifactory/auth", () => ({
+      ...realAuth,
+      authorizePermission: async (_principal: unknown, permission: string) => {
+        checkedPermissions.push(permission);
+        return { allowed: true };
+      },
+      setUserActive: async (_userId: string, active: boolean) => {
+        setUserActiveInput = active;
+        return {
+          id: USER_ID,
+          username: "alice",
+          email: "alice@example.com",
+          displayName: null,
+          isSystem: false,
+          isActive: active,
+          createdAt: new Date("2026-06-01T00:00:00.000Z"),
+          updatedAt: new Date("2026-06-01T00:00:00.000Z"),
+        };
+      },
+    }));
+
+    const { registerApiV1AccessManagementRoutes } = await import(
+      "./api-v1-access-management-routes"
+    );
+    const app = new Hono<AppEnv>();
+    app.use("*", async (c, next) => {
+      c.set("principal", { kind: "user", userId: "admin", username: "admin" });
+      await next();
+    });
+    registerApiV1AccessManagementRoutes(app);
+
+    const res = await app.request(`/users/${USER_ID}/active`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ active: false }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(checkedPermissions).toEqual(["user.deactivate"]);
+    expect(setUserActiveInput).toBe(false);
+  }, 10_000);
+});
