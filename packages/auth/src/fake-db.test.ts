@@ -51,7 +51,12 @@ describe("FakeDb harness", () => {
       await db.update({}).set({ c: 3 }).where({});
 
       expect(fake.queries).toEqual([
-        { kind: "insert", values: { a: 1 }, onConflict: true },
+        {
+          kind: "insert",
+          values: { a: 1 },
+          onConflict: true,
+          onConflictUpdate: { set: { b: 2 } },
+        },
         { kind: "update", set: { c: 3 } },
       ]);
     });

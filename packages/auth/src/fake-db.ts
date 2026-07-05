@@ -22,6 +22,8 @@ export interface RecordedQuery {
   set?: unknown;
   /** Whether `.onConflictDoUpdate(...)` was chained. */
   onConflict?: boolean;
+  /** Object passed to `.onConflictDoUpdate(...)`, if any. */
+  onConflictUpdate?: unknown;
   /** Whether `.onConflictDoNothing(...)` was chained. */
   onConflictDoNothing?: boolean;
 }
@@ -71,7 +73,10 @@ export class FakeDb {
         return (...args: unknown[]) => {
           if (prop === "values") record.values = args[0];
           if (prop === "set") record.set = args[0];
-          if (prop === "onConflictDoUpdate") record.onConflict = true;
+          if (prop === "onConflictDoUpdate") {
+            record.onConflict = true;
+            record.onConflictUpdate = args[0];
+          }
           if (prop === "onConflictDoNothing") record.onConflictDoNothing = true;
           return proxy;
         };

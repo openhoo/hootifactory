@@ -159,7 +159,7 @@ export async function syncOidcUser(
         .where(eq(users.id, user.id));
     }
 
-    await tx
+    const [identity] = await tx
       .insert(externalIdentities)
       .values({
         provider: OIDC_PROVIDER,
@@ -175,8 +175,13 @@ export async function syncOidcUser(
           externalIdentities.issuer,
           externalIdentities.subject,
         ],
-        set: { userId: user.id, email: input.email, lastLoginAt: new Date() },
-      });
+        set: { email: input.email, lastLoginAt: new Date() },
+        setWhere: eq(externalIdentities.userId, user.id),
+      })
+      .returning({ userId: externalIdentities.userId });
+    if (!identity || identity.userId !== user.id) {
+      throw new Error("oidc: identity is linked to another user");
+    }
 
     const validOrgIds = [...new Set(validGrants.map((grant) => grant.orgId))];
     if (validOrgIds.length > 0) {

@@ -84,7 +84,7 @@ describe("syncOidcUser provisioning", () => {
       fake.queue([]); // existing user by email -> none
       fake.queue([]); // uniqueUsername lookup -> available
       fake.queue([{ id: "user-1", username: "alice-sso", displayName: null }]); // insert user
-      fake.queue([]); // insert externalIdentities (onConflictDoUpdate)
+      fake.queue([{ userId: "user-1" }]); // insert externalIdentities (onConflictDoUpdate)
       fake.queue([]); // insert memberships
       fake.queue([]); // delete old groupMemberships
       fake.queue([]); // group lookup -> none
@@ -129,7 +129,7 @@ describe("syncOidcUser provisioning", () => {
       fake.queue([{ id: "taken" }]); // uniqueUsername attempt 0 -> taken
       fake.queue([]); // uniqueUsername attempt 1 -> free
       fake.queue([{ id: "user-2", username: "alice-sso-1", displayName: null }]); // insert user
-      fake.queue([]); // identity upsert
+      fake.queue([{ userId: "user-2" }]); // identity upsert
       fake.queue([]); // insert memberships
       fake.queue([]); // delete old groupMemberships
       fake.queue([]); // group lookup
@@ -167,7 +167,7 @@ describe("syncOidcUser provisioning", () => {
         },
       ]); // existing by email
       fake.queue([]); // update users (existing-user branch)
-      fake.queue([]); // identity upsert
+      fake.queue([{ userId: "local-1" }]); // identity upsert
       fake.queue([]); // insert memberships
       fake.queue([]); // delete old groupMemberships
       fake.queue([]); // group lookup
@@ -177,6 +177,42 @@ describe("syncOidcUser provisioning", () => {
       expect(result).toEqual({ id: "local-1", username: "alice" });
       // The existing-user branch issues an update, never a user insert.
       expect(fake.queries.some((q) => q.kind === "update")).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
+  test("does not reassign an existing OIDC identity to a different user", async () => {
+    const fake = new FakeDb();
+    const restore = fake.install(db);
+    try {
+      fake.queue([{ id: "org-1", slug: "acme" }]); // org lookup
+      fake.queue([]); // linked identity -> none at the start of the transaction
+      fake.queue([
+        {
+          id: "local-1",
+          email: "alice@oidc.test",
+          isActive: true,
+          username: "alice",
+          displayName: "Alice",
+        },
+      ]); // existing by email
+      fake.queue([]); // update users (rolled back by the thrown transaction)
+      fake.queue([]); // identity upsert returns no row when setWhere rejects another owner
+
+      await expect(
+        syncOidcUser(baseInput(), { allowExistingEmailLink: true, targetUserId: "local-1" }),
+      ).rejects.toThrow("identity is linked to another user");
+
+      const identityUpsert = fake.queries.find(
+        (q) =>
+          q.kind === "insert" &&
+          (q.values as { provider?: string } | undefined)?.provider === "oidc",
+      );
+      expect((identityUpsert?.onConflictUpdate as { set?: Record<string, unknown> }).set).toEqual({
+        email: "alice@oidc.test",
+        lastLoginAt: expect.any(Date),
+      });
     } finally {
       restore();
     }
