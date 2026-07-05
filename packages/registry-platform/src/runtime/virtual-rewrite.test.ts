@@ -22,6 +22,7 @@ describe("virtual registry response rewriting", () => {
       headers: {
         "content-length": "46",
         "content-type": "application/json",
+        etag: '"member-etag"',
         "x-source": "member",
       },
     });
@@ -31,6 +32,13 @@ describe("virtual registry response rewriting", () => {
     expect(rewritten.status).toBe(203);
     expect(rewritten.headers.get("content-length")).toBeNull();
     expect(rewritten.headers.get("content-type")).toBe("application/json");
+    expect(rewritten.headers.get("etag")).toBe(
+      metadataResponseEtag({
+        contentType: "application/json",
+        body: '{"dist":{"tarball":"/virtual/pkg/-/pkg.tgz"}}',
+      }),
+    );
+    expect(rewritten.headers.get("etag")).not.toBe('"member-etag"');
     expect(rewritten.headers.get("x-source")).toBe("member");
     await expect(rewritten.text()).resolves.toBe('{"dist":{"tarball":"/virtual/pkg/-/pkg.tgz"}}');
   });

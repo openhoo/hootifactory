@@ -52,9 +52,11 @@ export async function rewriteVirtualBody(
     return res;
   }
   const body = rewriteMountPathInText(await res.text(), memberMountPath, virtualMountPath);
+  const headers = headersWithoutContentLength(res.headers);
+  headers.set("etag", textEtag(body));
   return new Response(body, {
     status: res.status,
-    headers: headersWithoutContentLength(res.headers),
+    headers,
   });
 }
 
