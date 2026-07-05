@@ -269,13 +269,20 @@ describe("Homebrew adapter", () => {
 
   test("builds the formula index across packages and the names listing", async () => {
     const ctx = withHomebrewRepo();
-    ctx.data.packages.list = async () => [
-      { id: pkg.id, orgId: pkg.orgId, repositoryId: pkg.repositoryId, name: "hootcli" },
-    ];
+    let packageListCalls = 0;
+    let versionListCalls = 0;
+    ctx.data.packages.list = async () => {
+      packageListCalls += 1;
+      return [{ id: pkg.id, orgId: pkg.orgId, repositoryId: pkg.repositoryId, name: "hootcli" }];
+    };
     ctx.data.packages.listNames = async () => [{ name: "hootcli" }, { name: "aardvark" }];
-    ctx.data.versions.listLive = async () => [versionRow("1.2.3", stableMeta)];
+    ctx.data.versions.listLive = async () => {
+      versionListCalls += 1;
+      return [versionRow("1.2.3", stableMeta)];
+    };
 
-    const indexRes = await new HomebrewAdapter().handle(
+    const adapter = new HomebrewAdapter();
+    const indexRes = await adapter.handle(
       {
         entry: { method: "GET", pattern: "/api/formula.json", handlerId: "formulaIndex" },
         params: {},
@@ -288,6 +295,29 @@ describe("Homebrew adapter", () => {
     const formulas = (await indexRes.json()) as Array<{ name: string }>;
     expect(formulas).toHaveLength(1);
     expect(formulas[0]?.name).toBe("hootcli");
+    const etag = indexRes.headers.get("etag");
+    if (!etag) throw new Error("expected etag");
+
+    ctx.data.packages.list = async () => {
+      throw new Error("cached formula index should not list packages");
+    };
+    ctx.data.versions.listLive = async () => {
+      throw new Error("cached formula index should not list versions");
+    };
+    const cachedIndex = await adapter.handle(
+      {
+        entry: { method: "GET", pattern: "/api/formula.json", handlerId: "formulaIndex" },
+        params: {},
+        path: "/api/formula.json",
+      },
+      new Request("https://registry.test/api/formula.json", {
+        headers: { "if-none-match": etag },
+      }),
+      ctx,
+    );
+    expect(cachedIndex.status).toBe(304);
+    expect(packageListCalls).toBe(1);
+    expect(versionListCalls).toBe(1);
 
     const namesRes = await new HomebrewAdapter().handle(
       {
@@ -457,6 +487,56 @@ const publishMatch = {
 } satisfies RouteMatch;
 
 describe("Homebrew publish", () => {
+  test("publishing a bottle invalidates the cached formula index", async () => {
+    const ctx = withHomebrewRepo();
+    const adapter = new HomebrewAdapter();
+    ctx.data.packages.list = async () => [];
+    const beforePublish = await adapter.handle(
+      {
+        entry: { method: "GET", pattern: "/api/formula.json", handlerId: "formulaIndex" },
+        params: {},
+        path: "/api/formula.json",
+      },
+      new Request("https://registry.test/api/formula.json"),
+      ctx,
+    );
+    expect(await beforePublish.json()).toEqual([]);
+
+    let createdMetadata: Record<string, unknown> | undefined;
+    ctx.data.assets.findByScope = async () => null;
+    ctx.data.content.storeBlobStreamWithRef = async () => storedBlob();
+    ctx.data.packages.findOrCreate = async () => pkg;
+    ctx.data.versions.create = async (input) => {
+      createdMetadata = input.metadata;
+      return "ver_new";
+    };
+    ctx.data.assets.upsert = async () => ({}) as never;
+    ctx.data.packages.list = async () => [
+      { id: pkg.id, orgId: pkg.orgId, repositoryId: pkg.repositoryId, name: "hootcli" },
+    ];
+    ctx.data.versions.listLive = async () =>
+      createdMetadata ? [versionRow("1.2.3", createdMetadata)] : [];
+
+    const publishRes = await adapter.handle(
+      publishMatch,
+      publishRequest({ desc: "A demo CLI" }),
+      ctx,
+    );
+    expect(publishRes.status).toBe(201);
+
+    const afterPublish = await adapter.handle(
+      {
+        entry: { method: "GET", pattern: "/api/formula.json", handlerId: "formulaIndex" },
+        params: {},
+        path: "/api/formula.json",
+      },
+      new Request("https://registry.test/api/formula.json"),
+      ctx,
+    );
+    const formulas = (await afterPublish.json()) as Array<{ name: string }>;
+    expect(formulas.map((formula) => formula.name)).toEqual(["hootcli"]);
+  });
+
   test("rejects invalid :name/:version/:tag params before the handler", async () => {
     const ctx = withHomebrewRepo();
     const adapter = new HomebrewAdapter();

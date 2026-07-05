@@ -7,6 +7,7 @@ import {
   type RegistryRequestContext,
   registryAdapter,
   serveRegistryBlob,
+  textEtag,
   textResponseWithEtag,
 } from "@hootifactory/registry";
 import { buildHomebrewFormulaJson, type HomebrewFormulaJson } from "./homebrew-formula";
@@ -23,6 +24,13 @@ import {
 
 const JSON_CONTENT_TYPE = "application/json; charset=utf-8";
 const TEXT_CONTENT_TYPE = "text/plain; charset=utf-8";
+const FORMULA_INDEX_CACHE_MAX_ENTRIES = 64;
+
+interface CachedFormulaIndex {
+  body: string;
+  etag: string;
+  headers: Record<string, string>;
+}
 
 function parseFormulaName(name: string): string {
   return parseRegistryInput(HomebrewNameSchema, name, {
@@ -42,6 +50,8 @@ function stripJsonSuffix(value: string): string | null {
  * a hootifactory PUT extension for publishing bottles.
  */
 class HomebrewAdapterState {
+  private readonly formulaIndexCache = new Map<string, CachedFormulaIndex>();
+
   base(ctx: RegistryRequestContext): string {
     return `${ctx.baseUrl}/${ctx.repo.mountPath}`;
   }
@@ -69,6 +79,9 @@ class HomebrewAdapterState {
   }
 
   async formulaIndex(req: Request, ctx: RegistryRequestContext): Promise<Response> {
+    const cached = this.formulaIndexCache.get(ctx.repo.id);
+    if (cached) return textResponseWithEtag(req, cached.body, cached.headers, cached.etag);
+
     const summaries = await ctx.data.packages.list();
     const formulas: HomebrewFormulaJson[] = [];
     for (const summary of summaries) {
@@ -77,9 +90,24 @@ class HomebrewAdapterState {
     }
     // Deterministic name ordering keeps the index document stable for ETags.
     formulas.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    return jsonResponseWithEtag(req, formulas, {
-      "content-type": JSON_CONTENT_TYPE,
-    });
+    const body = JSON.stringify(formulas) ?? "null";
+    const headers = { "content-type": JSON_CONTENT_TYPE };
+    const etag = textEtag(body);
+    this.rememberFormulaIndex(ctx.repo.id, { body, etag, headers });
+    return textResponseWithEtag(req, body, headers, etag);
+  }
+
+  private clearFormulaIndexCache(ctx: RegistryRequestContext): void {
+    this.formulaIndexCache.delete(ctx.repo.id);
+  }
+
+  private rememberFormulaIndex(key: string, value: CachedFormulaIndex): void {
+    this.formulaIndexCache.set(key, value);
+    while (this.formulaIndexCache.size > FORMULA_INDEX_CACHE_MAX_ENTRIES) {
+      const oldest = this.formulaIndexCache.keys().next().value;
+      if (!oldest) break;
+      this.formulaIndexCache.delete(oldest);
+    }
   }
 
   async formulaNames(req: Request, ctx: RegistryRequestContext): Promise<Response> {
@@ -117,6 +145,18 @@ class HomebrewAdapterState {
       contentType: BOTTLE_MEDIA_TYPE,
       blocked: () => new Response("blocked by scan policy", { status: 403 }),
     });
+  }
+
+  async publish(
+    name: string,
+    version: string,
+    tag: string,
+    req: Request,
+    ctx: RegistryRequestContext,
+  ): Promise<Response> {
+    const response = await handleHomebrewPublish(name, version, tag, req, ctx);
+    if (response.status === 201) this.clearFormulaIndexCache(ctx);
+    return response;
   }
 }
 
@@ -181,8 +221,8 @@ const homebrewDefinition = registryAdapter("homebrew")
         },
         tag: { schema: HomebrewTagSchema, code: "NAME_INVALID", message: "invalid bottle tag" },
       })
-      .handle(({ params, req, ctx }) =>
-        handleHomebrewPublish(params.name, params.version, params.tag, req, ctx),
+      .calls((state, { params, req, ctx }) =>
+        state.publish(params.name, params.version, params.tag, req, ctx),
       ),
     route
       .get("/bottles/:file", "download")
