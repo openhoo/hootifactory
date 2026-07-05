@@ -2,7 +2,7 @@ import {
   bytesResponseWithEtag,
   createRegistryAdapterPlugin,
   Errors,
-  type RegistryPackageRow,
+  type RegistryPackageVersionRow,
   type RegistryRequestContext,
   registryAdapter,
   repoResponseCache,
@@ -55,12 +55,14 @@ class CranAdapterState {
   /** Build (or reuse a cached) `{ text, gz }` PACKAGES index for this repo. */
   private async index(ctx: RegistryRequestContext): Promise<IndexCacheBody> {
     const entry = await this.indexCache.get(ctx, "packages", async () => {
-      const names = await ctx.data.packages.listNames();
+      const packages = await ctx.data.packages.list();
+      const versionsByPackageId =
+        packages.length > 0
+          ? await ctx.data.versions.listLiveForPackages(packages, { orderByCreated: "asc" })
+          : new Map<string, RegistryPackageVersionRow[]>();
       const entries: CranIndexEntry[] = [];
-      for (const { name } of names) {
-        const pkg = await ctx.data.packages.findByName(name);
-        if (!pkg) continue;
-        const meta = await this.latestMeta(ctx, pkg);
+      for (const pkg of packages) {
+        const meta = this.latestMeta(versionsByPackageId.get(pkg.id) ?? []);
         if (meta) {
           entries.push({
             name: meta.name,
@@ -136,8 +138,7 @@ class CranAdapterState {
   }
 
   /** Highest live version's stored CRAN metadata, ordered by CRAN version. */
-  private async latestMeta(ctx: RegistryRequestContext, pkg: RegistryPackageRow) {
-    const rows = await ctx.data.versions.listLive(pkg);
+  private latestMeta(rows: RegistryPackageVersionRow[]) {
     let best: {
       row: (typeof rows)[0];
       meta: NonNullable<ReturnType<typeof parseCranVersionMeta>>;

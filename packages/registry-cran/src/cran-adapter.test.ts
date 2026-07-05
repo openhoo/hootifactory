@@ -138,11 +138,17 @@ describe("CranAdapter", () => {
 
   test("GET /src/contrib/PACKAGES regenerates a control-stanza index, cacheable", async () => {
     const ctx = cranContext();
-    ctx.data.packages.listNames = async () => [{ name: "demo" }];
-    ctx.data.packages.findByName = async (name) => pkgRow(name);
-    ctx.data.versions.listLive = async (_pkg, opts) => {
-      expect(opts).toBeUndefined();
-      return [versionRow(storedMeta)];
+    ctx.data.packages.list = async () => [pkgRow("demo")];
+    ctx.data.packages.findByName = async () => {
+      throw new Error("PACKAGES rebuild should not look up each package by name");
+    };
+    ctx.data.versions.listLive = async () => {
+      throw new Error("PACKAGES rebuild should batch live versions");
+    };
+    ctx.data.versions.listLiveForPackages = async (pkgs, opts) => {
+      expect(pkgs.map((pkg) => pkg.name)).toEqual(["demo"]);
+      expect(opts).toEqual({ orderByCreated: "asc" });
+      return new Map([[pkgs[0]!.id, [versionRow(storedMeta)]]]);
     };
 
     const res = await new CranAdapter().handle(
@@ -174,9 +180,9 @@ describe("CranAdapter", () => {
 
   test("GET /src/contrib/PACKAGES.gz serves a gzip variant with an ETag", async () => {
     const ctx = cranContext();
-    ctx.data.packages.listNames = async () => [{ name: "demo" }];
-    ctx.data.packages.findByName = async (name) => pkgRow(name);
-    ctx.data.versions.listLive = async () => [versionRow(storedMeta)];
+    ctx.data.packages.list = async () => [pkgRow("demo")];
+    ctx.data.versions.listLiveForPackages = async (pkgs) =>
+      new Map([[pkgs[0]!.id, [versionRow(storedMeta)]]]);
 
     const res = await new CranAdapter().handle(
       match("packagesGz", "/src/contrib/PACKAGES.gz", {}),
@@ -478,9 +484,9 @@ describe("CranAdapter", () => {
     const blob: Uint8Array = storedBytes;
     // The blob the registry persisted is byte-identical to the uploaded tarball.
     expect(blob).toEqual(tarball);
-    ctx.data.packages.listNames = async () => [{ name: "demo" }];
-    ctx.data.packages.findByName = async (name) => pkgRow(name);
-    ctx.data.versions.listLive = async () => [versionRow(meta)];
+    ctx.data.packages.list = async () => [pkgRow("demo")];
+    ctx.data.versions.listLiveForPackages = async (pkgs) =>
+      new Map([[pkgs[0]!.id, [versionRow(meta)]]]);
     ctx.data.versions.findLive = async () => versionRow(meta);
     ctx.data.content.blobRefExists = async () => true;
     ctx.data.content.serveBlobIfClean = async ({ digest: served, contentType }) => {
@@ -501,6 +507,7 @@ describe("CranAdapter", () => {
     if (md5InIndex === undefined) throw new Error("PACKAGES is missing an MD5sum field");
 
     // GET the tarball and verify the served bytes hash to that same MD5sum.
+    ctx.data.packages.findByName = async (name) => pkgRow(name);
     const dlRes = await adapter.handle(
       match("download", "/src/contrib/:filename", { filename: "demo_1.2.3.tar.gz" }),
       new Request("https://r.test/cran/private/src/contrib/demo_1.2.3.tar.gz"),
