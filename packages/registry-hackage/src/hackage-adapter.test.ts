@@ -188,7 +188,11 @@ describe("Hackage adapter", () => {
 
   test("GET /01-index.tar.gz regenerates the index from live versions, cacheable", async () => {
     const ctx = hackageContext();
-    ctx.data.packages.listNames = async () => [{ name: "demo" }, { name: "alpha" }];
+    let listNamesCalls = 0;
+    ctx.data.packages.listNames = async () => {
+      listNamesCalls += 1;
+      return [{ name: "demo" }, { name: "alpha" }];
+    };
     ctx.data.packages.findByName = async (name) => pkgRow(name);
     ctx.data.versions.listLive = async (row, opts) => {
       expect(opts).toEqual({ orderByCreated: "asc" });
@@ -204,7 +208,8 @@ describe("Hackage adapter", () => {
       ];
     };
 
-    const res = await new HackageAdapter().handle(
+    const adapter = new HackageAdapter();
+    const res = await adapter.handle(
       {
         entry: { method: "GET", pattern: "/01-index.tar.gz", handlerId: "index" },
         params: {},
@@ -226,7 +231,10 @@ describe("Hackage adapter", () => {
     expect(text.indexOf("alpha/1.0/alpha.cabal")).toBeLessThan(text.indexOf("demo/1.0/demo.cabal"));
 
     if (!etag) throw new Error("expected ETag");
-    const cached = await new HackageAdapter().handle(
+    ctx.data.packages.listNames = async () => {
+      throw new Error("cached index should not rebuild");
+    };
+    const cached = await adapter.handle(
       {
         entry: { method: "GET", pattern: "/01-index.tar.gz", handlerId: "index" },
         params: {},
@@ -238,6 +246,7 @@ describe("Hackage adapter", () => {
       ctx,
     );
     expect(cached.status).toBe(304);
+    expect(listNamesCalls).toBe(1);
   });
 
   test("GET /package/<name>-<version> returns the version summary with hosted urls", async () => {
@@ -625,11 +634,25 @@ describe("Hackage adapter", () => {
 
   test("POST /packages/ publishes a multipart upload, deriving id from the .cabal", async () => {
     const ctx = statefulHackageContext();
+    const adapter = new HackageAdapter();
+
+    const beforePublish = await adapter.handle(
+      indexMatch("/01-index.tar.gz", "index", "/01-index.tar.gz"),
+      new Request("https://registry.test/01-index.tar.gz"),
+      ctx,
+    );
+    expect(beforePublish.status).toBe(200);
+    expect(
+      new TextDecoder()
+        .decode(gunzipSync(new Uint8Array(await beforePublish.arrayBuffer())))
+        .includes("demo/1.2.3/demo.cabal"),
+    ).toBe(false);
+
     const sdist = buildSdistTarGz([{ path: "demo-1.2.3/demo.cabal", content: CABAL }]);
     const form = new FormData();
     form.set("package", new File([sdist], "demo-1.2.3.tar.gz", { type: "application/gzip" }));
 
-    const res = await new HackageAdapter().handle(
+    const res = await adapter.handle(
       {
         entry: { method: "POST", pattern: "/packages/", handlerId: "publishUpload" },
         params: {},
@@ -640,6 +663,18 @@ describe("Hackage adapter", () => {
     );
     expect(res.status).toBe(201);
     expect(await res.json()).toEqual({ ok: true, package: "demo-1.2.3" });
+
+    const afterPublish = await adapter.handle(
+      indexMatch("/01-index.tar.gz", "index", "/01-index.tar.gz"),
+      new Request("https://registry.test/01-index.tar.gz"),
+      ctx,
+    );
+    expect(afterPublish.status).toBe(200);
+    expect(
+      new TextDecoder()
+        .decode(gunzipSync(new Uint8Array(await afterPublish.arrayBuffer())))
+        .includes("demo/1.2.3/demo.cabal"),
+    ).toBe(true);
   });
 
   test("POST /packages/ 400s when the multipart 'package' field is missing", async () => {

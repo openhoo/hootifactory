@@ -1,4 +1,5 @@
 import {
+  bytesEtag,
   bytesResponseWithEtag,
   createRegistryAdapterPlugin,
   Errors,
@@ -34,6 +35,13 @@ const INDEX_PATH = "/01-index.tar.gz";
 const INDEX_PATH_PLAIN = "/01-index.tar";
 /** The legacy (non-secure `secure: False` repo) index filename, gzip-compressed. */
 const LEGACY_INDEX_PATH = "/00-index.tar.gz";
+const INDEX_CACHE_MAX_ENTRIES = 64;
+
+interface CachedIndex {
+  body: Uint8Array;
+  etag: string;
+  headers: Record<string, string>;
+}
 
 function parseName(name: string): string {
   return parseRegistryInput(HackageNameSchema, name, {
@@ -53,6 +61,8 @@ function parseName(name: string): string {
  * the uploaded sdist and persisted.
  */
 class HackageAdapterState {
+  private readonly indexCache = new Map<string, CachedIndex>();
+
   /**
    * The package index tarball, regenerated from live versions. Served gzipped at
    * `01-index.tar.gz` (secure) and `00-index.tar.gz` (legacy), and uncompressed
@@ -63,10 +73,34 @@ class HackageAdapterState {
     ctx: RegistryRequestContext,
     format: "gz" | "tar" = "gz",
   ): Promise<Response> {
+    const cacheKey = this.indexCacheKey(ctx, format);
+    const cached = this.indexCache.get(cacheKey);
+    if (cached) return bytesResponseWithEtag(req, cached.body, cached.headers, cached.etag);
+
     const entries = await this.indexEntries(ctx);
     const body = format === "tar" ? buildIndexTar(entries) : buildIndexTarGz(entries);
-    const contentType = format === "tar" ? "application/x-tar" : "application/gzip";
-    return bytesResponseWithEtag(req, body, { "content-type": contentType });
+    const headers = { "content-type": format === "tar" ? "application/x-tar" : "application/gzip" };
+    const etag = bytesEtag(body);
+    this.rememberIndex(cacheKey, { body, etag, headers });
+    return bytesResponseWithEtag(req, body, headers, etag);
+  }
+
+  private indexCacheKey(ctx: RegistryRequestContext, format: "gz" | "tar"): string {
+    return `${ctx.repo.id}:${format}`;
+  }
+
+  private clearIndexCache(ctx: RegistryRequestContext): void {
+    this.indexCache.delete(this.indexCacheKey(ctx, "gz"));
+    this.indexCache.delete(this.indexCacheKey(ctx, "tar"));
+  }
+
+  private rememberIndex(key: string, value: CachedIndex): void {
+    this.indexCache.set(key, value);
+    while (this.indexCache.size > INDEX_CACHE_MAX_ENTRIES) {
+      const oldest = this.indexCache.keys().next().value;
+      if (!oldest) break;
+      this.indexCache.delete(oldest);
+    }
   }
 
   /** Collect the index entries (`<name>/<version>/<name>.cabal`) in deterministic order. */
@@ -180,7 +214,9 @@ class HackageAdapterState {
       code: "NAME_INVALID",
       message: "invalid Hackage version",
     });
-    return handleHackagePublish(split, req, ctx);
+    const response = await handleHackagePublish(split, req, ctx);
+    if (response.status === 201) this.clearIndexCache(ctx);
+    return response;
   }
 
   /**
@@ -189,7 +225,9 @@ class HackageAdapterState {
    * `.cabal` (the path carries no id), then validated like the PUT route.
    */
   async publishUpload(req: Request, ctx: RegistryRequestContext): Promise<Response> {
-    return handleHackagePublish(null, req, ctx);
+    const response = await handleHackagePublish(null, req, ctx);
+    if (response.status === 201) this.clearIndexCache(ctx);
+    return response;
   }
 
   /**
