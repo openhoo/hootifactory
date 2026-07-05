@@ -348,8 +348,8 @@ async function processScanInner(
     throw new Error(`no scannable bytes available for artifact ${art.digest}`);
   }
   // Fan the dependency-input scanners (built-in advisory DB + optional OSV) out
-  // over the resolved dependency set. Dependency scanners are fail-open: an
-  // outage is surfaced but never gates the scan.
+  // over the resolved dependency set. Any scanner outage becomes a synthetic
+  // finding so enforce-mode policy cannot mistake partial coverage for clean.
   await withSpan(
     "scan.dependencies",
     {
@@ -367,11 +367,22 @@ async function processScanInner(
       for (const { scanner, error } of dependencyResult.errors) {
         span.setAttribute("scan.dependencies.failed", true);
         addSpanEvent("scan.dependency_scanner_failed", { "scan.scanner": scanner });
-        logger.warn("dependency scanner failed; treating as no dependency findings", {
+        logger.warn("dependency scanner failed; recording coverage finding", {
           scanner,
           osvEcosystem,
           error,
         });
+      }
+      if (dependencyResult.errors.length > 0) {
+        found.push(
+          dependencyScannerCoverageFinding({
+            artifactName: artName,
+            artifactVersion: artVersion,
+            ecosystem: osvEcosystem,
+            purlType,
+            failedScanners: dependencyResult.errors.map(({ scanner }) => scanner),
+          }),
+        );
       }
     },
   );
@@ -388,4 +399,27 @@ async function processScanInner(
     dbClient,
   );
   await applyPolicy(art, repo, results, dbClient);
+}
+
+function dependencyScannerCoverageFinding(input: {
+  artifactName: string | null;
+  artifactVersion: string | null;
+  ecosystem: string;
+  purlType?: string;
+  failedScanners: string[];
+}): NormalizedFinding {
+  return {
+    type: "vuln",
+    severity: "critical",
+    title: "Dependency scanner coverage incomplete",
+    description:
+      "One or more dependency scanners failed, so dependency vulnerability policy coverage is incomplete.",
+    packageName: input.artifactName ?? undefined,
+    packageVersion: input.artifactVersion ?? undefined,
+    data: {
+      ecosystem: input.ecosystem,
+      purlType: input.purlType ?? null,
+      failedScanners: input.failedScanners,
+    },
+  };
 }

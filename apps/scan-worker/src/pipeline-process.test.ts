@@ -45,6 +45,28 @@ const runtime = {
   ],
 } as unknown as ScannerRuntime;
 
+const failingDependencyRuntime = {
+  options: {},
+  scanners: [
+    {
+      plugin: {
+        id: "osv",
+        displayName: "OSV",
+        capabilities: {
+          inputKind: "dependencies",
+          findingTypes: new Set(["vuln"]),
+          network: true,
+        },
+        configFromEnv: () => null,
+        available: () => true,
+        scanDependencies: () => Promise.reject(new Error("osv unavailable")),
+      },
+      config: null,
+      available: true,
+    },
+  ],
+} as unknown as ScannerRuntime;
+
 const artifactRow = {
   id: "art-1",
   digest: "sha256:abc",
@@ -361,5 +383,34 @@ describe("processScan orchestration", () => {
     // the dependency target was built from the artifact + repo
     expect(recorded.dependencyTargets).toHaveLength(1);
     expect(recorded.persisted?.findings.map((f) => f.type)).toEqual(["secret"]);
+  });
+
+  test("adds a critical coverage finding when a dependency scanner fails", async () => {
+    const { recorded, processScan } = await setup({
+      selectResults: [[artifactRow], [repoRow]],
+      module: moduleNoScan,
+      scanStoredBytes: async () => ({
+        available: true,
+        scannedPayload: true,
+        findings: [],
+      }),
+      deps: { deps: { leftpad: "1.0.0" }, osvEcosystem: "npm", purlType: "npm" },
+    });
+    await processScan("art-1", failingDependencyRuntime);
+    expect(recorded.persisted?.findings).toEqual([
+      expect.objectContaining({
+        type: "vuln",
+        severity: "critical",
+        title: "Dependency scanner coverage incomplete",
+        packageName: "demo",
+        packageVersion: "1.0.0",
+        data: expect.objectContaining({
+          ecosystem: "npm",
+          purlType: "npm",
+          failedScanners: ["osv"],
+        }),
+      }),
+    ]);
+    expect(recorded.policyApplied?.findings).toEqual(recorded.persisted?.findings);
   });
 });
