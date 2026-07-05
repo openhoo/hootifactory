@@ -41,6 +41,7 @@ import {
   mergeNpmSearchBodies,
   npmSearchWindow,
   parseNpmSearchBody,
+  rewriteNpmSearchBodyLinks,
 } from "./npm-virtual-search";
 import { buildPackument, mergePackuments } from "./packument";
 
@@ -340,10 +341,14 @@ class NpmAdapterState {
     const bodies = await input.collectMemberResponses(({ req }) => allNpmSearchResultsRequest(req));
     const result = mergeNpmSearchBodies(
       await Promise.all(
-        bodies.map(async ({ response }) =>
+        bodies.map(async ({ member, response }) =>
           response.status >= 400
             ? null
-            : parseNpmSearchBody(await response.json().catch(() => null)),
+            : rewriteNpmSearchBodyLinks(
+                parseNpmSearchBody(await response.json().catch(() => null)),
+                member.mountPath,
+                input.ctx.repo.mountPath,
+              ),
         ),
       ),
       npmSearchWindow(input.req),

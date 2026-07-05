@@ -659,8 +659,12 @@ describe("npm adapter virtual search", () => {
   test("merges member search bodies and adds a timestamp", async () => {
     const adapter = new NpmAdapter();
     if (!adapter.virtualSearch) throw new Error("expected virtualSearch");
-    const member: ResolvedRepo = createTestResolvedRepo({ id: "member_1" });
+    const member: ResolvedRepo = createTestResolvedRepo({
+      id: "member_1",
+      mountPath: "npm/member",
+    });
     const ctx = createTestRegistryContext();
+    ctx.repo = { ...ctx.repo, moduleId: "npm", mountPath: "npm/virtual" };
     const input: RegistryVirtualSearchInput = {
       req: new Request("https://registry.test/-/v1/search?text=left&size=5"),
       ctx,
@@ -674,7 +678,18 @@ describe("npm adapter virtual search", () => {
           {
             member,
             response: Response.json({
-              objects: [{ package: { name: "left-pad", version: "1.0.0" } }],
+              objects: [
+                {
+                  package: {
+                    name: "left-pad",
+                    version: "1.0.0",
+                    links: {
+                      npm: "https://registry.test/npm/member/left-pad",
+                      bugs: "https://bugs.test/left-pad",
+                    },
+                  },
+                },
+              ],
               total: 1,
             }),
           },
@@ -690,10 +705,12 @@ describe("npm adapter virtual search", () => {
     const res = await adapter.virtualSearch(input);
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
-      objects: Array<{ package: { name: string } }>;
+      objects: Array<{ package: { name: string; links: { npm: string; bugs: string } } }>;
       time: string;
     };
     expect(body.objects.map((o) => o.package.name)).toEqual(["left-pad"]);
+    expect(body.objects[0]?.package.links.npm).toBe("https://registry.test/npm/virtual/left-pad");
+    expect(body.objects[0]?.package.links.bugs).toBe("https://bugs.test/left-pad");
     expect(typeof body.time).toBe("string");
   });
 });

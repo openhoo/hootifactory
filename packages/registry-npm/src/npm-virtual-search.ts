@@ -1,7 +1,7 @@
 import { Errors } from "@hootifactory/registry";
 
-interface NpmSearchBody {
-  objects?: Array<{ package?: { name?: unknown }; [key: string]: unknown }>;
+export interface NpmSearchBody {
+  objects?: Array<{ package?: { name?: unknown; links?: unknown }; [key: string]: unknown }>;
   total?: number;
   [key: string]: unknown;
 }
@@ -31,6 +31,35 @@ export function parseNpmSearchBody(value: unknown): NpmSearchBody | null {
   return body;
 }
 
+export function rewriteNpmSearchBodyLinks(
+  body: NpmSearchBody | null,
+  memberMountPath: string,
+  virtualMountPath: string,
+): NpmSearchBody | null {
+  if (!body || memberMountPath === virtualMountPath) return body;
+  return {
+    ...body,
+    objects: body.objects?.map((object) => {
+      const links = object.package?.links;
+      if (!links || typeof links !== "object") return object;
+      return {
+        ...object,
+        package: {
+          ...object.package,
+          links: Object.fromEntries(
+            Object.entries(links).map(([key, value]) => [
+              key,
+              typeof value === "string"
+                ? rewriteMountPathInUrl(value, memberMountPath, virtualMountPath)
+                : value,
+            ]),
+          ),
+        },
+      };
+    }),
+  };
+}
+
 export function mergeNpmSearchBodies(
   bodies: Iterable<NpmSearchBody | null>,
   window: { from: number; size: number },
@@ -49,6 +78,16 @@ export function mergeNpmSearchBodies(
     objects: objects.slice(window.from, window.from + window.size),
     total: objects.length,
   };
+}
+
+function rewriteMountPathInUrl(
+  value: string,
+  memberMountPath: string,
+  virtualMountPath: string,
+): string {
+  const marker = `/${memberMountPath.replace(/^\/+|\/+$/g, "")}/`;
+  if (!value.includes(marker)) return value;
+  return value.replace(marker, `/${virtualMountPath.replace(/^\/+|\/+$/g, "")}/`);
 }
 
 function boundedSearchInteger(
