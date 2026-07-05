@@ -255,6 +255,76 @@ describe("processScan orchestration", () => {
     expect(recorded.persisted?.findings).toEqual([blobFinding]);
   });
 
+  test("caps deep manifest graph traversal and persists a policy-visible finding", async () => {
+    const moduleWithGraph = {
+      id: "test",
+      scan: {
+        contentAddressableManifestGraph: {
+          noPayloadReason: "oci_no_payload",
+          references: (raw: string) => {
+            const index = Number(raw);
+            return Number.isFinite(index)
+              ? { blobs: [], manifests: [`sha256:child-${index + 1}`] }
+              : { blobs: [], manifests: [] };
+          },
+        },
+      },
+    };
+    const { recorded, processScan } = await setup({
+      selectResults: [[artifactRow], [repoRow]],
+      module: moduleWithGraph,
+      scanStoredBytes: async () => ({ available: false, scannedPayload: false, findings: [] }),
+      manifest: async (digest) => {
+        if (digest === "sha256:abc") return { raw: "0" };
+        const match = /^sha256:child-(\d+)$/.exec(digest);
+        return match ? { raw: match[1] ?? "" } : null;
+      },
+    });
+
+    await processScan("art-1", runtime);
+
+    expect(recorded.manifestLoads.length).toBeLessThanOrEqual(33);
+    expect(recorded.manifestLoads).not.toContain("sha256:child-33");
+    expect(recorded.persisted?.findings).toEqual([
+      expect.objectContaining({
+        type: "vuln",
+        severity: "high",
+        title: "OCI manifest graph scan budget exceeded",
+      }),
+    ]);
+    expect(recorded.policyApplied?.findings).toHaveLength(1);
+  });
+
+  test("caps manifest graph fan-out before loading unbounded child references", async () => {
+    const childDigests = Array.from({ length: 4097 }, (_, i) => `sha256:child-${i}`);
+    const moduleWithGraph = {
+      id: "test",
+      scan: {
+        contentAddressableManifestGraph: {
+          noPayloadReason: "oci_no_payload",
+          references: () => ({ blobs: [], manifests: childDigests }),
+        },
+      },
+    };
+    const { recorded, processScan } = await setup({
+      selectResults: [[artifactRow], [repoRow]],
+      module: moduleWithGraph,
+      scanStoredBytes: async () => ({ available: false, scannedPayload: false, findings: [] }),
+      manifest: async (digest) => (digest === "sha256:abc" ? { raw: "root" } : null),
+    });
+
+    await processScan("art-1", runtime);
+
+    expect(recorded.manifestLoads).toEqual(["sha256:abc"]);
+    expect(recorded.persisted?.findings[0]).toEqual(
+      expect.objectContaining({
+        type: "vuln",
+        severity: "high",
+        title: "OCI manifest graph scan budget exceeded",
+      }),
+    );
+  });
+
   test("marks clean+skipped when the manifest graph has no scannable payload", async () => {
     const moduleEmptyGraph = {
       id: "test",

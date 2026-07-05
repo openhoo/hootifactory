@@ -27,6 +27,10 @@ export {
 export { mapWithBoundedConcurrency };
 
 const MANIFEST_REFERENCE_SCAN_CONCURRENCY = 3;
+const MAX_MANIFEST_GRAPH_MANIFESTS = 256;
+const MAX_MANIFEST_GRAPH_DEPTH = 32;
+const MAX_MANIFEST_GRAPH_REFERENCES = 4096;
+const MAX_MANIFEST_GRAPH_BLOB_SCANS = 1024;
 
 /**
  * Backend + collaborator seams for the scan pipeline. Every field defaults to the
@@ -177,18 +181,33 @@ async function processScanInner(
     if (!graph) return null;
     const references = graph.references;
     const seen = new Set<string>();
-    const queue = [digest];
+    const queue: Array<{ digest: string; depth: number }> = [{ digest, depth: 0 }];
     let next = 0;
     let rootFound = false;
     let referenceCount = 0;
+    let blobScanCount = 0;
+    let budgetExceeded = false;
 
-    async function scanQueuedManifest(manifestDigest: string): Promise<void> {
+    async function scanQueuedManifest(manifestDigest: string, depth: number): Promise<void> {
       return withSpan(
         "scan.manifest_graph",
         { "artifact.digest": manifestDigest },
         async (span) => {
+          if (budgetExceeded) {
+            span.setAttribute("scan.manifest_graph.budget_exceeded", true);
+            return;
+          }
           if (seen.has(manifestDigest)) {
             span.setAttribute("scan.manifest_graph.seen", true);
+            return;
+          }
+          if (seen.size >= MAX_MANIFEST_GRAPH_MANIFESTS || depth > MAX_MANIFEST_GRAPH_DEPTH) {
+            budgetExceeded = true;
+            span.setAttributes({
+              "scan.manifest_graph.budget_exceeded": true,
+              "scan.manifest_graph.depth": depth,
+              "scan.manifest_graph.unique_count": seen.size,
+            });
             return;
           }
           seen.add(manifestDigest);
@@ -208,13 +227,26 @@ async function processScanInner(
             "scan.manifest_graph.manifest_refs": refs.manifests.length,
           });
           referenceCount += refs.blobs.length + refs.manifests.length;
+          if (referenceCount > MAX_MANIFEST_GRAPH_REFERENCES) {
+            budgetExceeded = true;
+            span.setAttribute("scan.manifest_graph.budget_exceeded", true);
+            return;
+          }
+          const remainingBlobBudget = MAX_MANIFEST_GRAPH_BLOB_SCANS - blobScanCount;
+          const blobRefs = remainingBlobBudget > 0 ? refs.blobs.slice(0, remainingBlobBudget) : [];
+          blobScanCount += blobRefs.length;
+          if (blobRefs.length < refs.blobs.length) {
+            budgetExceeded = true;
+            span.setAttribute("scan.manifest_graph.budget_exceeded", true);
+          }
           await mapWithBoundedConcurrency(
-            refs.blobs,
+            blobRefs,
             MANIFEST_REFERENCE_SCAN_CONCURRENCY,
             (blobDigest) => scanReferencedBytes(() => scanArtifactBytes(blobDigest)),
           );
+          if (budgetExceeded) return;
           for (const childDigest of refs.manifests) {
-            if (!seen.has(childDigest)) queue.push(childDigest);
+            if (!seen.has(childDigest)) queue.push({ digest: childDigest, depth: depth + 1 });
           }
           span.setAttribute("scan.manifest_graph.reference_count", referenceCount);
         },
@@ -226,9 +258,9 @@ async function processScanInner(
         while (next < queue.length) {
           const index = next;
           next += 1;
-          const manifestDigest = queue[index];
-          if (manifestDigest)
-            await scanReferencedManifests(() => scanQueuedManifest(manifestDigest));
+          const item = queue[index];
+          if (item)
+            await scanReferencedManifests(() => scanQueuedManifest(item.digest, item.depth));
         }
       }),
     );
@@ -242,6 +274,31 @@ async function processScanInner(
           span.setAttribute("scan.manifest_graph.unique_count", seen.size);
         }
         span.setAttribute("scan.manifest_graph.reference_count", referenceCount);
+        span.setAttribute("scan.manifest_graph.blob_scan_count", blobScanCount);
+        span.setAttribute("scan.manifest_graph.budget_exceeded", budgetExceeded);
+        if (budgetExceeded) {
+          found.push({
+            type: "vuln",
+            severity: "high",
+            title: "OCI manifest graph scan budget exceeded",
+            description:
+              "The OCI manifest graph exceeded scan worker traversal limits before all referenced payloads could be scanned.",
+            packageName: artName ?? undefined,
+            packageVersion: artVersion ?? undefined,
+            data: {
+              digest,
+              uniqueManifests: seen.size,
+              references: referenceCount,
+              blobScans: blobScanCount,
+              limits: {
+                manifests: MAX_MANIFEST_GRAPH_MANIFESTS,
+                depth: MAX_MANIFEST_GRAPH_DEPTH,
+                references: MAX_MANIFEST_GRAPH_REFERENCES,
+                blobScans: MAX_MANIFEST_GRAPH_BLOB_SCANS,
+              },
+            },
+          });
+        }
         return referenceCount;
       },
     );
@@ -275,7 +332,7 @@ async function processScanInner(
     scannedManifestGraph = refs !== null;
     manifestReferenceCount = refs ?? 0;
   }
-  if (!scannedBytePayload && Object.keys(deps).length === 0) {
+  if (!scannedBytePayload && Object.keys(deps).length === 0 && found.length === 0) {
     if (await isDeletedPackageVersion()) {
       await markSkipped(art, "package_version_deleted", dbClient);
       return;
