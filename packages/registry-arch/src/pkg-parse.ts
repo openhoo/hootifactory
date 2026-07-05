@@ -12,16 +12,20 @@ import { type ArchPkgInfo, parsePkgInfo } from "./arch-validation";
  * `unsupported_compression` and the caller falls back to filename parsing.
  */
 
-// Cap the inflated tar to keep a single decompression bounded, but high enough
-// not to reject real packages — Arch packages routinely exceed tens of MiB
-// uncompressed (toolchains/games run into the hundreds of MiB), so a small cap
-// would mis-report valid uploads as "malformed".
-const MAX_TAR_BYTES = 2 * 1024 * 1024 * 1024;
+// Cap metadata tar inflation in the request path. `.PKGINFO` is expected near
+// the front of pacman package archives; this keeps hostile zstd expansion from
+// scaling to the full upload limit while leaving room for unusual package
+// headers.
+export const MAX_PKGINFO_TAR_BYTES = 64 * 1024 * 1024;
 const MAX_TAR_ENTRIES = 512;
 
 export type PkgInfoResult =
   | { ok: true; info: ArchPkgInfo }
   | { ok: false; reason: "malformed" | "unsupported_compression" };
+
+export interface ReadPkgInfoOptions {
+  maxTarBytes?: number;
+}
 
 /** Locate a file's bytes in an uncompressed tar stream by name (or null). */
 function readTarFile(tar: Uint8Array, wanted: string[]): Uint8Array | null {
@@ -53,7 +57,10 @@ function readTarFile(tar: Uint8Array, wanted: string[]): Uint8Array | null {
 }
 
 /** Inflate the package's tar stream from its outer compression layer. */
-function inflatePackage(bytes: Uint8Array): PkgInfoResult | { ok: true; tar: Uint8Array } {
+function inflatePackage(
+  bytes: Uint8Array,
+  maxTarBytes: number,
+): PkgInfoResult | { ok: true; tar: Uint8Array } {
   // xz magic: FD 37 7A 58 5A 00 ("\xFD7zXZ\0").
   const isXz =
     bytes.length >= 6 &&
@@ -65,7 +72,7 @@ function inflatePackage(bytes: Uint8Array): PkgInfoResult | { ok: true; tar: Uin
     bytes[5] === 0x00;
   if (isXz) return { ok: false, reason: "unsupported_compression" };
   try {
-    const tar = zstdDecompressSync(bytes, { maxOutputLength: MAX_TAR_BYTES });
+    const tar = zstdDecompressSync(bytes, { maxOutputLength: maxTarBytes });
     return { ok: true, tar: new Uint8Array(tar.buffer, tar.byteOffset, tar.byteLength) };
   } catch {
     return { ok: false, reason: "malformed" };
@@ -73,9 +80,9 @@ function inflatePackage(bytes: Uint8Array): PkgInfoResult | { ok: true; tar: Uin
 }
 
 /** Extract and parse `.PKGINFO` from a pacman package archive. */
-export function readPkgInfo(bytes: Uint8Array): PkgInfoResult {
+export function readPkgInfo(bytes: Uint8Array, options: ReadPkgInfoOptions = {}): PkgInfoResult {
   if (bytes.byteLength === 0) return { ok: false, reason: "malformed" };
-  const inflated = inflatePackage(bytes);
+  const inflated = inflatePackage(bytes, options.maxTarBytes ?? MAX_PKGINFO_TAR_BYTES);
   if (!("tar" in inflated)) return inflated;
   const pkginfo = readTarFile(inflated.tar, [".PKGINFO", "./.PKGINFO"]);
   if (!pkginfo) return { ok: false, reason: "malformed" };

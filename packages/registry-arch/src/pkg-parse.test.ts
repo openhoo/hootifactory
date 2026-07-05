@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { buildArchPackage } from "./arch-fixtures";
+import { zstdCompressSync } from "node:zlib";
+import { buildArchPackage, buildPkgInfoTar } from "./arch-fixtures";
 import { readPkgInfo } from "./pkg-parse";
 
 describe("pkg parse", () => {
@@ -36,5 +37,15 @@ describe("pkg parse", () => {
   test("reports malformed for non-archive bytes", () => {
     expect(readPkgInfo(new Uint8Array([1, 2, 3, 4]))).toEqual({ ok: false, reason: "malformed" });
     expect(readPkgInfo(new Uint8Array())).toEqual({ ok: false, reason: "malformed" });
+  });
+
+  test("rejects zstd packages that inflate past the metadata tar budget", () => {
+    const tar = buildPkgInfoTar("pkgname = foo\npkgver = 1.2.3-1\narch = x86_64\n");
+    const zst = zstdCompressSync(tar);
+
+    expect(readPkgInfo(new Uint8Array(zst), { maxTarBytes: 512 })).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
   });
 });
