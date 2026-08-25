@@ -5,5 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 
+[dependencies]
+chrono = { workspace = true }
+config = { workspace = true }
+db = { workspace = true }
+lettre = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
 [lints]
 workspace = true

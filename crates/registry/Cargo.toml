@@ -5,5 +5,23 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 
+[dependencies]
+types = { workspace = true }
+hooti-core = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+http = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+tracing = { workspace = true }
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+http-body-util = { workspace = true }
+tokio = { workspace = true }
