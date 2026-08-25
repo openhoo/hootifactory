@@ -277,7 +277,7 @@ describe("processScan orchestration", () => {
     expect(recorded.persisted?.findings).toEqual([blobFinding]);
   });
 
-  test("caps deep manifest graph traversal and persists a policy-visible finding", async () => {
+  test("caps deep manifest graph traversal and fails closed instead of persisting a finding", async () => {
     const moduleWithGraph = {
       id: "test",
       scan: {
@@ -303,21 +303,19 @@ describe("processScan orchestration", () => {
       },
     });
 
-    await processScan("art-1", runtime);
+    await expect(processScan("art-1", runtime)).rejects.toThrow(
+      "OCI manifest graph scan budget exceeded",
+    );
 
     expect(recorded.manifestLoads.length).toBeLessThanOrEqual(33);
     expect(recorded.manifestLoads).not.toContain("sha256:child-33");
-    expect(recorded.persisted?.findings).toEqual([
-      expect.objectContaining({
-        type: "vuln",
-        severity: "high",
-        title: "OCI manifest graph scan budget exceeded",
-      }),
-    ]);
-    expect(recorded.policyApplied?.findings).toHaveLength(1);
+    // Fail closed: the coverage failure must NOT reach persistence or policy —
+    // an enforce policy ignoring 'high' severity would pass a partial scan.
+    expect(recorded.persisted).toBeNull();
+    expect(recorded.policyApplied).toBeNull();
   });
 
-  test("caps manifest graph fan-out before loading unbounded child references", async () => {
+  test("caps manifest graph fan-out before loading unbounded child references and fails closed", async () => {
     const childDigests = Array.from({ length: 4097 }, (_, i) => `sha256:child-${i}`);
     const moduleWithGraph = {
       id: "test",
@@ -335,16 +333,14 @@ describe("processScan orchestration", () => {
       manifest: async (digest) => (digest === "sha256:abc" ? { raw: "root" } : null),
     });
 
-    await processScan("art-1", runtime);
+    await expect(processScan("art-1", runtime)).rejects.toThrow(
+      "OCI manifest graph scan budget exceeded",
+    );
 
     expect(recorded.manifestLoads).toEqual(["sha256:abc"]);
-    expect(recorded.persisted?.findings[0]).toEqual(
-      expect.objectContaining({
-        type: "vuln",
-        severity: "high",
-        title: "OCI manifest graph scan budget exceeded",
-      }),
-    );
+    // Fan-out caps fail the scan closed instead of persisting a finding.
+    expect(recorded.persisted).toBeNull();
+    expect(recorded.policyApplied).toBeNull();
   });
 
   test("marks clean+skipped when the manifest graph has no scannable payload", async () => {

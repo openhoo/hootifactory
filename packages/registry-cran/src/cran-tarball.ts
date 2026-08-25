@@ -1,5 +1,6 @@
 import { createGunzip } from "node:zlib";
 import { probeTarMember } from "@hootifactory/registry";
+import { parseControlFields } from "./control-stanza";
 
 /**
  * Minimal reader for a CRAN source package (`<pkg>_<version>.tar.gz`, a gzipped
@@ -69,6 +70,10 @@ function probeDescription(tar: Uint8Array): ProbeResult {
 export interface CranDescription {
   /** The top-level directory the DESCRIPTION lived under (the claimed package root). */
   top: string;
+  /**
+   * DESCRIPTION decoded to Unicode: a declared legacy `Encoding:` (latin1 & co)
+   * is honored during decoding and its stale declaration stripped from the text.
+   */
   text: string;
 }
 
@@ -103,7 +108,7 @@ export function extractCranDescription(archive: Uint8Array): Promise<CranDescrip
       const tar = chunks.length === 1 ? chunk : concatChunks(chunks, consumed);
       const probe = probeDescription(tar);
       if (probe.kind === "found") {
-        settle({ top: probe.entry.top, text: new TextDecoder().decode(probe.entry.bytes) });
+        settle({ top: probe.entry.top, text: decodeDescriptionText(probe.entry.bytes) });
         return;
       }
       if (probe.kind === "absent") {
@@ -131,4 +136,67 @@ function concatChunks(chunks: Uint8Array[], total: number): Uint8Array {
     offset += chunk.length;
   }
   return out;
+}
+
+/**
+ * DESCRIPTION `Encoding:` declarations we can transcode, normalized to bare
+ * lowercase alphanumerics and mapped to pre-built decoders. Only the latin1
+ * family is covered — by far the most common legacy declaration, and the one
+ * set of labels this runtime's TextDecoder implements (R's `latin1` is decoded
+ * as windows-1252 because that is what the label standardly means: the
+ * printable CP1252 range). Any other declared encoding keeps the plain UTF-8
+ * decode rather than failing the publish outright.
+ */
+const LEGACY_DECODERS: Record<string, TextDecoder> = {
+  latin1: new TextDecoder("windows-1252"),
+  iso88591: new TextDecoder("windows-1252"),
+  cp1252: new TextDecoder("windows-1252"),
+  windows1252: new TextDecoder("windows-1252"),
+};
+
+/**
+ * Decode a raw DESCRIPTION member to Unicode. Legacy packages may declare a
+ * non-UTF-8 `Encoding:` (Writing R Extensions §1.1.1); decoding those bytes as
+ * UTF-8 would silently turn every non-ASCII sequence into U+FFFD mojibake that
+ * then gets persisted in controlFields and re-served in PACKAGES. So decode as
+ * UTF-8 first, inspect the declared encoding, and re-decode with the matching
+ * legacy decoder when one applies. The transcoded text no longer IS latin1,
+ * so its stale declaration is stripped — re-emitting `Encoding: latin1` beside
+ * UTF-8 bytes would make R clients misread the stanza all over again.
+ */
+function decodeDescriptionText(bytes: Uint8Array): string {
+  const text = new TextDecoder().decode(bytes);
+  const declared = parseControlFields(text).Encoding?.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+  const decoder = declared === undefined ? undefined : LEGACY_DECODERS[declared];
+  if (decoder === undefined) return text;
+  return stripEncodingField(decoder.decode(bytes));
+}
+
+/**
+ * Drop the `Encoding:` field (and any of its continuation lines) from the
+ * first stanza of a control text, mirroring parseControlFields' stanza rules
+ * so the removed lines are exactly the ones it folded into that field.
+ * Content past the blank line terminating the stanza is preserved verbatim.
+ */
+function stripEncodingField(text: string): string {
+  const kept: string[] = [];
+  let firstStanza = true;
+  let skipContinuations = false;
+  for (const line of text.split("\n")) {
+    if (firstStanza) {
+      const raw = line.endsWith("\r") ? line.slice(0, -1) : line;
+      if (raw.trim() === "") {
+        firstStanza = false;
+      } else if (/^encoding[ \t]*:/i.test(raw)) {
+        skipContinuations = true;
+        continue;
+      } else if (skipContinuations && (raw[0] === " " || raw[0] === "\t")) {
+        continue;
+      } else {
+        skipContinuations = false;
+      }
+    }
+    kept.push(line);
+  }
+  return kept.join("\n");
 }

@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 
 const DB_NAME = "hootifactory_test";
 const TEST_DATABASE_URL =
@@ -10,13 +10,28 @@ const TEST_DATABASE_URL =
  * migration so the Bun-only Drizzle driver is used.
  */
 export default async function globalSetup(): Promise<void> {
-  const pgEnv = { ...process.env, PGPASSWORD: "hootifactory" };
+  // Provision against exactly the server TEST_DATABASE_URL targets so an
+  // E2E_DATABASE_URL override (different host, port, credentials, or database
+  // name) is honored end to end instead of always touching local defaults.
+  const url = new URL(TEST_DATABASE_URL);
+  const dbName = decodeURIComponent(url.pathname.slice(1));
+  const psqlArgs = [
+    "-h",
+    url.hostname,
+    "-p",
+    url.port || "5432",
+    ...(url.username ? ["-U", decodeURIComponent(url.username)] : []),
+    "-d",
+    "postgres",
+    "-c",
+    `CREATE DATABASE "${dbName}"`,
+  ];
   try {
-    execSync(`psql -h localhost -U hootifactory -d postgres -c "CREATE DATABASE ${DB_NAME}"`, {
+    execFileSync("psql", psqlArgs, {
       stdio: "ignore",
-      env: pgEnv,
+      env: { ...process.env, PGPASSWORD: decodeURIComponent(url.password) },
     });
-    console.log(`[e2e] created database ${DB_NAME}`);
+    console.log(`[e2e] created database ${dbName}`);
   } catch {
     // already exists — fine
   }

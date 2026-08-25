@@ -99,7 +99,7 @@ export function scanDependenciesAgainstAdvisories(
 ): NormalizedFinding[] {
   const out: NormalizedFinding[] = [];
   for (const [name, version] of Object.entries(deps ?? {})) {
-    const adv = ADVISORIES[name];
+    const adv = Object.hasOwn(ADVISORIES, name) ? ADVISORIES[name] : undefined;
     if (adv && isVersionVulnerable(version, adv.fixedVersion)) {
       out.push({
         type: "vuln",

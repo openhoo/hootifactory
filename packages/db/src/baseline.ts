@@ -6,8 +6,9 @@ import { createDatabaseClient } from "./client";
 /**
  * Operator tool for upgrading a database across a migration squash:
  * replaces the recorded (pre-squash) migration chain with the current journal
- * up to the squash boundary (the last migration marked as a breakpoint),
- * marking those migrations as applied WITHOUT running their DDL.
+ * up to the squash boundary passed as `--until <journal idx>` (default 0,
+ * the squashed base entry), marking those migrations as applied WITHOUT
+ * running their DDL.
  *
  * Post-squash migrations are left unstamped so `bun run db:migrate` will
  * apply them on the next run.
@@ -21,8 +22,25 @@ const migrationsFolder = join(here, "..", "migrations");
 
 export async function baselineMigrations(): Promise<void> {
   const migrations = readMigrationFiles({ migrationsFolder });
-  const lastBreakpoint = migrations.reduce<number>((last, m, i) => (m.bps ? i : last), -1);
-  const toBaseline = lastBreakpoint >= 0 ? migrations.slice(0, lastBreakpoint + 1) : migrations;
+  // The journal's `bps` flag marks drizzle-kit statement splitting, not the
+  // squash boundary, so the boundary is taken explicitly: `--until <journal
+  // idx>` of the last pre-squash migration, defaulting to 0 (the base).
+  const untilFlag = process.argv.indexOf("--until");
+  const untilRaw = untilFlag === -1 ? undefined : process.argv[untilFlag + 1];
+  const boundaryIdx = untilFlag === -1 ? 0 : Number.parseInt(untilRaw ?? "", 10);
+  const boundaryValid =
+    Number.isInteger(boundaryIdx) &&
+    boundaryIdx >= 0 &&
+    boundaryIdx < migrations.length;
+  if (!boundaryValid) {
+    console.error(
+      `[db] Pass --until <journal idx> of the last pre-squash migration ` +
+        `(0-${migrations.length - 1});\n` +
+        `[db] default 0 stamps only the squashed base entry. Got: ${untilRaw ?? "<none>"}`,
+    );
+    process.exit(1);
+  }
+  const toBaseline = migrations.slice(0, boundaryIdx + 1);
   const skipped = migrations.length - toBaseline.length;
 
   const client = createDatabaseClient({

@@ -508,6 +508,9 @@ function hasRuntimeCode(content: string): boolean {
     if (/^export\s+(default\b|[*{])/.test(line)) {
       return true; // default export, value re-export, or barrel
     }
+    if (!/^(?:import|export)\b/.test(line) && !/^(?:type|interface|declare)\b/.test(line)) {
+      return true; // bare executable statement
+    }
   }
   return false;
 }

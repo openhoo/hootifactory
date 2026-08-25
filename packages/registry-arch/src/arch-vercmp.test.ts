@@ -16,9 +16,9 @@ describe("archVercmp", () => {
     expect(archVercmp("1.2.3-2", "1.2.3-1")).toBe(1);
   });
 
-  test("a present pkgrel outranks an absent one", () => {
-    expect(archVercmp("1.2.3-1", "1.2.3")).toBe(1);
-    expect(archVercmp("1.2.3", "1.2.3-1")).toBe(-1);
+  test("a version without pkgrel equals its rel-suffixed twin (libalpm)", () => {
+    expect(archVercmp("1.2.3-1", "1.2.3")).toBe(0);
+    expect(archVercmp("1.2.3", "1.2.3-1")).toBe(0);
   });
 
   test("epoch dominates the version", () => {

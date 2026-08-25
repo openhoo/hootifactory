@@ -6,12 +6,16 @@
  *
  * The algorithm mirrors alpm's `rpmvercmp`/`alpm_pkg_vercmp`:
  *   1. Compare epochs numerically (a missing epoch is 0).
- *   2. Compare the version segments block-by-block, where a block is a maximal
- *      run of digits or of letters. Numeric blocks always outrank alpha blocks;
- *      numeric blocks compare as integers (leading zeros stripped); alpha blocks
- *      compare lexically. A side that still has segments left outranks one that
- *      has run out (with the alpha-vs-end exception below).
- *   3. Compare pkgrel the same way (a missing pkgrel sorts below a present one).
+ *   2. Compare the versions block-by-block, where a block is a maximal run of
+ *      digits or of letters. Skipping the separators between blocks is itself
+ *      decisive: when the sides skip different numbers of separators, the side
+ *      with the LONGER separator run is newer ("1.0~rc1" > "1.0rc1"). Numeric
+ *      blocks always outrank alpha blocks; numeric blocks compare as integers
+ *      (leading zeros stripped); alpha blocks compare lexically. When one side
+ *      runs out, the raw next character decides: an alpha leftover loses
+ *      ("1.5b" < "1.5"), any other leftover wins ("1.5.a" > "1.5").
+ *   3. Compare pkgrel the same way, but only when BOTH versions carry one —
+ *      a version without pkgrel equals its rel-suffixed twin.
  */
 
 function splitEpoch(v: string): { epoch: number; rest: string } {
@@ -39,9 +43,15 @@ function rawVerCmp(a: string, b: string): number {
   let i = 0;
   let j = 0;
   while (i < a.length || j < b.length) {
-    // Skip any run of non-alphanumeric separators on both sides.
+    // Skip any run of non-alphanumeric separators on both sides. The runs are
+    // themselves decisive: rpmvercmp stops here when their lengths differ and
+    // the side with the LONGER separator run is newer ("2___a" > "2_a").
+    const aSep = i;
+    const bSep = j;
     while (i < a.length && !isDigit(a[i] as string) && !isAlpha(a[i] as string)) i += 1;
     while (j < b.length && !isDigit(b[j] as string) && !isAlpha(b[j] as string)) j += 1;
+    if (i - aSep !== j - bSep) return i - aSep < j - bSep ? -1 : 1;
+    // One side ran out of characters: settle below on the RAW positions.
     if (i >= a.length || j >= b.length) break;
 
     const aDigit = isDigit(a[i] as string);
@@ -64,14 +74,17 @@ function rawVerCmp(a: string, b: string): number {
       if (aSeg !== bSeg) return aSeg > bSeg ? 1 : -1;
     }
   }
-  // Whichever side still has an alphanumeric segment left is greater, with the
-  // rpmvercmp quirk that a trailing alpha segment loses to "ran out".
-  const aRest = a.slice(i).replace(/[^A-Za-z0-9]/g, "");
-  const bRest = b.slice(j).replace(/[^A-Za-z0-9]/g, "");
-  if (aRest === "" && bRest === "") return 0;
-  if (aRest === "") return isAlpha(bRest[0] as string) ? 1 : -1;
-  if (bRest === "") return isAlpha(aRest[0] as string) ? -1 : 1;
-  return 0;
+  // rpmvercmp's final showdown tests the RAW next character: a leftover that
+  // starts with a letter loses to having run out ("1.5b" < "1.5"), while any
+  // other leftover — digit or separator prefix — wins ("1.5.a" > "1.5"). Both
+  // sides exhausted with equal separator runs also lands here (-1), the same
+  // asymmetry libalpm ships.
+  const aLeft = i < a.length;
+  const bLeft = j < b.length;
+  if ((!aLeft && !(bLeft && isAlpha(b[j] as string))) || (aLeft && isAlpha(a[i] as string))) {
+    return -1;
+  }
+  return 1;
 }
 
 /** -1 / 0 / 1 for `a` < / == / > `b` under pacman version ordering. */
@@ -84,9 +97,8 @@ export function archVercmp(a: string, b: string): number {
   const pb = splitPkgrel(eb.rest);
   const verCmp = rawVerCmp(pa.ver, pb.ver);
   if (verCmp !== 0) return verCmp;
-  // Equal version: a present pkgrel outranks an absent one; otherwise compare.
-  if (pa.rel === null && pb.rel === null) return 0;
-  if (pa.rel === null) return -1;
-  if (pb.rel === null) return 1;
+  // Equal version: libalpm compares pkgrel only when BOTH versions carry one,
+  // so a version without pkgrel equals its rel-suffixed twin ("1.5" == "1.5-1").
+  if (pa.rel === null || pb.rel === null) return 0;
   return rawVerCmp(pa.rel, pb.rel);
 }

@@ -18,8 +18,10 @@ export function decodeModuleDirective(mod: string): string | null {
   for (const line of mod.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("//")) continue;
-    const match = /^module\s+(\S+)\s*$/.exec(trimmed);
-    return match?.[1] ?? null;
+    const match = /^module\s+("[^"]*"|\S+)\s*(?:\/\/.*)?$/.exec(trimmed);
+    if (!match?.[1]) continue;
+    const path = match[1];
+    return path.startsWith('"') && path.endsWith('"') ? path.slice(1, -1) : path;
   }
   return null;
 }
@@ -140,6 +142,7 @@ export function validateGoModuleZipResult(
   bytes: Uint8Array,
   moduleName: string,
   version: string,
+  options: { allowMissingGoMod?: boolean } = {},
 ): GoModuleZipValidationResult {
   if (bytes.byteLength < 22) return { ok: false, error: "zip payload is too short" };
   if (bytes.byteLength > MAX_ZIP_FILE_BYTES) return { ok: false, error: "zip file is too large" };
@@ -222,7 +225,10 @@ export function validateGoModuleZipResult(
   if (pos > centralOffset + centralSize) {
     return { ok: false, error: "zip central directory exceeds declared size" };
   }
-  if (goMod === null) return { ok: false, error: "zip is missing go.mod" };
+  if (goMod === null) {
+    if (options.allowMissingGoMod) return { ok: true, goMod: "" };
+    return { ok: false, error: "zip is missing go.mod" };
+  }
   return { ok: true, goMod };
 }
 

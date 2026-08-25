@@ -1,4 +1,4 @@
-import { Sha256DigestSchema, textEtag, z } from "@hootifactory/registry";
+import { RegistryError, Sha256DigestSchema, textEtag, z } from "@hootifactory/registry";
 
 /**
  * Conan recipe-reference name/version/user/channel segments. Conan permits
@@ -131,7 +131,10 @@ export function packageVersionKey(rrev: string, packageId: string, prev: string)
 export function buildConanFilesResponse(files: Record<string, ConanFileEntry>): {
   files: Record<string, Record<string, never>>;
 } {
-  const out: Record<string, Record<string, never>> = {};
+  // Prototype-less map: stored filenames include attacker-controlled keys such
+  // as `__proto__`, which must round-trip as own properties rather than vanish
+  // into the object literal's inherited setter.
+  const out: Record<string, Record<string, never>> = Object.create(null);
   for (const name of Object.keys(files).sort()) out[name] = {};
   return { files: out };
 }
@@ -161,8 +164,20 @@ export function conanJsonResponse(body: unknown, init?: { status?: number }): Re
  * search patterns are shell-style globs over the reference string; we escape
  * every regex metacharacter and map only `*`->`.*` and `?`->`.`. The pattern is
  * anchored, so `zlib/*` matches `zlib/1.2.13@acme/stable` but not `zlibng/...`.
+ *
+ * The pattern is untrusted client input and is tested against every stored
+ * package name, so it is bounded before compiling: wildcard runs collapse
+ * (`**` behaves exactly like `*`) and over-complex patterns are rejected with
+ * a 400 instead of compiling into a catastrophic-backtracking regex.
  */
 export function conanSearchPatternToRegExp(pattern: string, ignoreCase: boolean): RegExp {
+  // Bound untrusted input before compiling; alternating wildcards would
+  // otherwise backtrack catastrophically on crafted patterns.
+  pattern = pattern.replace(/\*{2,}/g, "*");
+  const wildcards = (pattern.match(/[*?]/g) ?? []).length;
+  if (pattern.length > 512 || wildcards > 16) {
+    throw new RegistryError(400, "NAME_INVALID", "search pattern too complex");
+  }
   let body = "";
   for (const ch of pattern) {
     if (ch === "*") body += ".*";

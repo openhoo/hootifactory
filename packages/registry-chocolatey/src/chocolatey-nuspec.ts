@@ -62,11 +62,11 @@ function readNuspecXml(zip: Uint8Array): string | null {
     const extraLen = u16(zip, p + 30);
     const commentLen = u16(zip, p + 32);
     const localOff = u32(zip, p + 42);
-    if (compSize > MAX_NUSPEC_BYTES || uncompSize > MAX_NUSPEC_BYTES) return null;
     if (p + 46 + nameLen + extraLen + commentLen > zip.byteLength) return null;
     const name = new TextDecoder().decode(zip.subarray(p + 46, p + 46 + nameLen));
     p += 46 + nameLen + extraLen + commentLen;
     if (!/^[^/]+\.nuspec$/i.test(name)) continue; // root-level *.nuspec only
+    if (compSize > MAX_NUSPEC_BYTES || uncompSize > MAX_NUSPEC_BYTES) return null;
     if (u32(zip, localOff) !== 0x04034b50) return null;
     const dataStart = localOff + 30 + u16(zip, localOff + 26) + u16(zip, localOff + 28);
     if (dataStart > zip.byteLength || dataStart + compSize > zip.byteLength) return null;

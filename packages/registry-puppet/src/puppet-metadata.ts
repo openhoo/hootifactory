@@ -26,7 +26,7 @@ export interface PuppetReleaseObject {
     uri: string;
     slug: string;
     name: string;
-    owner: { uri: string; slug: string; username: string };
+    owner: { slug: string; username: string };
   };
   version: string;
   metadata: PuppetMetadata;
@@ -55,7 +55,7 @@ export interface PuppetModuleObject {
   updated_at: string;
   deprecated_at: string | null;
   deprecated_for: string | null;
-  owner: { uri: string; slug: string; username: string };
+  owner: { slug: string; username: string };
   current_release: PuppetReleaseObject;
   releases: PuppetModuleReleaseSummary[];
   homepage_url: string | null;
@@ -111,7 +111,6 @@ function moduleRef(
     slug,
     name,
     owner: {
-      uri: `/${mountPath}/v3/users/${owner}`,
       slug: owner,
       username: owner,
     },
@@ -213,7 +212,6 @@ export function buildPuppetModuleObject(input: {
     deprecated_at: null,
     deprecated_for: null,
     owner: {
-      uri: `/${url.mountPath}/v3/users/${owner}`,
       slug: owner,
       username: owner,
     },
@@ -274,8 +272,14 @@ export function buildPuppetReleaseListResponse(input: {
   };
 }
 
+/**
+ * Whether a version carries a SemVer prerelease tag. Build metadata is
+ * stripped first: `2.0.0+b2026-08-24` is a stable release, not a prerelease.
+ */
 export function isPrereleasePuppetVersion(version: string): boolean {
-  return version.includes("-");
+  const plus = version.indexOf("+");
+  const withoutBuild = plus >= 0 ? version.slice(0, plus) : version;
+  return withoutBuild.includes("-");
 }
 
 /** Compare two SemVer strings; a release outranks its own prerelease. */

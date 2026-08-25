@@ -115,7 +115,7 @@ export function buildHexApiRelease(input: {
   }
   return {
     version,
-    url: hexTarballUrl(baseUrl, mountPath, name, version),
+    url: apiReleaseUrl(baseUrl, mountPath, name, version),
     has_docs: false,
     checksum: meta.outerChecksum,
     inner_checksum: meta.innerChecksum,

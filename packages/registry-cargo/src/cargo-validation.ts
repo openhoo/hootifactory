@@ -68,7 +68,7 @@ export const CargoPublishMetadataSchema = z.looseObject({
   rust_version: z.string().min(1).max(128).nullable().optional(),
 });
 
-export const CargoOwnersBodySchema = z.strictObject({
+export const CargoOwnersBodySchema = z.looseObject({
   users: z.array(z.string().min(1).max(256)).max(100),
 });
 

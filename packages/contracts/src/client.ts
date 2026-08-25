@@ -123,8 +123,8 @@ async function req(
     const msg = v1Error.success
       ? v1Error.data.error.message
       : legacyError.success
-        ? (legacyError.data.error ?? res.statusText)
-        : res.statusText;
+        ? (legacyError.data.error ?? (res.statusText || `HTTP ${res.status}`))
+        : (res.statusText || `HTTP ${res.status}`);
     throw new ApiError(res.status, msg, data);
   }
   return data;

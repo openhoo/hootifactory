@@ -63,7 +63,12 @@ export async function parseGoUploadRequest(
 
 export function validateGoUploadPlan(moduleName: string, plan: GoUploadPlan): GoUploadError | null {
   const { mod, version, zipBytes } = plan;
-  const zipResult = validateGoModuleZipResult(zipBytes, moduleName, version);
+  // Classic +incompatible releases may lack a root go.mod in the zip; fall back
+  // to the form-supplied mod text for the module-path comparison below.
+  const isIncompatible = version.endsWith("+incompatible");
+  const zipResult = validateGoModuleZipResult(zipBytes, moduleName, version, {
+    allowMissingGoMod: isIncompatible,
+  });
   if (!zipResult.ok) {
     return {
       body: { error: `invalid module zip: ${zipResult.error}` },
@@ -72,7 +77,7 @@ export function validateGoUploadPlan(moduleName: string, plan: GoUploadPlan): Go
   }
 
   const declaredModule = decodeModuleDirective(mod);
-  const zipModule = decodeModuleDirective(zipResult.goMod);
+  const zipModule = decodeModuleDirective(zipResult.goMod || mod);
   if (declaredModule !== moduleName || zipModule !== moduleName) {
     return {
       body: { error: "go.mod module path does not match upload URL" },
@@ -83,7 +88,7 @@ export function validateGoUploadPlan(moduleName: string, plan: GoUploadPlan): Go
   const pathMajor = modulePathMajor(moduleName);
   const verMajor = parseSemver(version)?.nums[0];
   if (verMajor != null) {
-    if (pathMajor != null ? verMajor !== pathMajor : verMajor >= 2) {
+    if (pathMajor != null ? verMajor !== pathMajor : verMajor >= 2 && !isIncompatible) {
       return {
         body: { error: "version major does not match module path major suffix" },
         status: 400,

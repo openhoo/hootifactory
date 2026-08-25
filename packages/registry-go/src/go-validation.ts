@@ -33,8 +33,8 @@ export function decodeBang(value: string): string | null {
   return decoded;
 }
 
-/** Canonical Go semver: vMAJOR.MINOR.PATCH with optional -prerelease / +build. */
-const GO_VERSION_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+/** Canonical Go semver: vMAJOR.MINOR.PATCH with optional -prerelease; +incompatible is the only canonical build suffix. */
+const GO_VERSION_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+incompatible)?$/;
 
 export const GoModuleSchema = z
   .string()

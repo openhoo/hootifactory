@@ -3,13 +3,25 @@ import { Sha256DigestSchema, Sha256HexSchema, z } from "@hootifactory/registry";
 /**
  * Vagrant box names are `:user/:box`. Each segment accepts letters (either case),
  * digits, dot, underscore, and dash, mirroring what the client and Vagrant Cloud
- * permit.
+ * permit. JS prototype key names (`__proto__`, `constructor`, `prototype`) are
+ * excluded even though their characters would otherwise qualify.
  */
-const NAME_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
-/** Box versions are SemVer-ish: letters, digits, dot, plus, underscore, dash. */
-const VERSION_RE = /^[A-Za-z0-9.+_-]+$/;
-/** Provider names, e.g. `virtualbox`, `vmware_desktop`, `libvirt`, `hyperv`. */
-const PROVIDER_RE = /^[A-Za-z0-9._-]+$/;
+const NAME_SEGMENT_RE = /^(?!__proto__$|constructor$|prototype$)[A-Za-z0-9._-]+$/;
+/**
+ * Box versions must remain parseable by the `vagrant` CLI, which feeds every
+ * served version through Ruby's `Gem::Version.new`: build metadata (`+`),
+ * underscores, non-digit-leading or empty components make the whole served
+ * catalog document malformed for clients. Digits-leading, dot-separated
+ * alphanumeric components plus an optional `-prerelease` fit both Gem::Version
+ * and SemVer (and thereby exclude prototype key names on their own).
+ */
+const VERSION_RE = /^\d+(\.[0-9A-Za-z]+)*(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
+/**
+ * Provider names, e.g. `virtualbox`, `vmware_desktop`, `libvirt`, `hyperv`.
+ * A name becomes a persisted metadata record key, so JS prototype key names
+ * (`__proto__`, `constructor`, `prototype`) are excluded up front.
+ */
+const PROVIDER_RE = /^(?!__proto__$|constructor$|prototype$)[A-Za-z0-9._-]+$/;
 
 export function isValidVagrantNameSegment(value: string): boolean {
   return NAME_SEGMENT_RE.test(value);

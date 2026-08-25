@@ -217,6 +217,17 @@ async function processScanInner(
           });
           if (!manifest) {
             span.setAttribute("scan.manifest_graph.found", false);
+            // A referenced child manifest that vanished from the content store
+            // means part of the declared manifest graph can never be scanned.
+            // Fail the scan instead of silently treating the branch as empty —
+            // otherwise a sibling branch's scannable blob lets the root scan
+            // persist a clean verdict over an incomplete graph. A missing ROOT
+            // keeps the legacy handling below (null → skip/no-payload path).
+            if (manifestDigest !== digest) {
+              throw new Error(
+                `referenced manifest ${manifestDigest} is missing from the content store`,
+              );
+            }
             return;
           }
           if (manifestDigest === digest) rootFound = true;
@@ -253,17 +264,29 @@ async function processScanInner(
       );
     }
 
+    // Settle ALL traversal loops before failing: a rejected manifest/blob scan
+    // must not abandon sibling worker loops mid-flight — their scanner
+    // subprocesses and temp-file work would keep running untracked while
+    // processScan reports failure and the outbox schedules a retry over them.
+    // Capture the first error, stop scheduling NEW manifests, drain whatever is
+    // in flight, then rethrow so the run still fails closed.
+    let firstTraversalError: unknown = null;
     await Promise.all(
       Array.from({ length: MANIFEST_REFERENCE_SCAN_CONCURRENCY }, async () => {
-        while (next < queue.length) {
+        while (next < queue.length && firstTraversalError === null) {
           const index = next;
           next += 1;
           const item = queue[index];
-          if (item)
+          if (!item) continue;
+          try {
             await scanReferencedManifests(() => scanQueuedManifest(item.digest, item.depth));
+          } catch (err) {
+            firstTraversalError ??= err;
+          }
         }
       }),
     );
+    if (firstTraversalError !== null) throw firstTraversalError;
 
     if (!rootFound) return null;
     return withSpan(
@@ -277,27 +300,19 @@ async function processScanInner(
         span.setAttribute("scan.manifest_graph.blob_scan_count", blobScanCount);
         span.setAttribute("scan.manifest_graph.budget_exceeded", budgetExceeded);
         if (budgetExceeded) {
-          found.push({
-            type: "vuln",
-            severity: "high",
-            title: "OCI manifest graph scan budget exceeded",
-            description:
-              "The OCI manifest graph exceeded scan worker traversal limits before all referenced payloads could be scanned.",
-            packageName: artName ?? undefined,
-            packageVersion: artVersion ?? undefined,
-            data: {
-              digest,
-              uniqueManifests: seen.size,
-              references: referenceCount,
-              blobScans: blobScanCount,
-              limits: {
-                manifests: MAX_MANIFEST_GRAPH_MANIFESTS,
-                depth: MAX_MANIFEST_GRAPH_DEPTH,
-                references: MAX_MANIFEST_GRAPH_REFERENCES,
-                blobScans: MAX_MANIFEST_GRAPH_BLOB_SCANS,
-              },
-            },
-          });
+          // Fail closed: exceeding a traversal limit means some referenced
+          // payloads were never scanned, so this is a scan coverage failure,
+          // not a policy-input finding — an enforce policy that ignores 'high'
+          // severity would otherwise wave a partially scanned graph through as
+          // clean. Throwing routes the artifact into recordScanFailure /
+          // markFailed instead of a successful policy decision.
+          throw new Error(
+            `OCI manifest graph scan budget exceeded for ${digest}: ` +
+              `${seen.size} unique manifests, ${referenceCount} references, ` +
+              `${blobScanCount} blob scans (limits: manifests=${MAX_MANIFEST_GRAPH_MANIFESTS}, ` +
+              `depth=${MAX_MANIFEST_GRAPH_DEPTH}, references=${MAX_MANIFEST_GRAPH_REFERENCES}, ` +
+              `blobScans=${MAX_MANIFEST_GRAPH_BLOB_SCANS})`,
+          );
         }
         return referenceCount;
       },

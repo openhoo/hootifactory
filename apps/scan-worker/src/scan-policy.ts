@@ -40,18 +40,33 @@ export function loadPolicy(orgId: string, repoName: string): Promise<RegistrySca
 }
 
 export function dedupeFindings(items: NormalizedFinding[]): NormalizedFinding[] {
-  const seen = new Set<string>();
-  const out: NormalizedFinding[] = [];
+  const byKey = new Map<string, NormalizedFinding>();
   for (const finding of items) {
     const key = `${finding.type}:${finding.vulnId ?? finding.title ?? ""}:${
       finding.purl ?? finding.packageName ?? ""
     }`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(finding);
-    }
+    const kept = byKey.get(key);
+    byKey.set(key, kept ? mergeDuplicateFinding(kept, finding) : finding);
   }
-  return out;
+  return [...byKey.values()];
+}
+
+/**
+ * Grype and Trivy can report the same CVE/PURL, and fan-out appends results in
+ * completion order — keeping whichever duplicate arrived first would make the
+ * policy outcome nondeterministic and could discard a critical behind a high.
+ * Merge conservatively instead: the worse severity wins, and the higher CVSS
+ * score survives even when it came from the lower-severity copy (dropping a 9.8
+ * behind a kept 7.5 would silently loosen a maxCvss gate). Fully equal
+ * duplicates keep the first.
+ */
+function mergeDuplicateFinding(a: NormalizedFinding, b: NormalizedFinding): NormalizedFinding {
+  const worst = SEVERITY_ORDER[a.severity] >= SEVERITY_ORDER[b.severity] ? a : b;
+  const cvssA = typeof a.cvssScore === "number" ? a.cvssScore : -1;
+  const cvssB = typeof b.cvssScore === "number" ? b.cvssScore : -1;
+  const maxCvss = Math.max(cvssA, cvssB);
+  if (maxCvss < 0 || worst.cvssScore === maxCvss) return worst;
+  return { ...worst, cvssScore: maxCvss };
 }
 
 export function evaluateScanPolicy(

@@ -48,8 +48,10 @@ export type PuppetUpstreamRelease = z.output<typeof PuppetUpstreamReleaseSchema>
 
 const PuppetUpstreamModuleSchema = z.looseObject({
   slug: z.string().min(1).max(256),
-  current_release: PuppetUpstreamReleaseSchema.optional(),
-  releases: z.array(PuppetUpstreamReleaseSchema).max(5000).optional(),
+  // Validated per element in parsePuppetUpstreamModule so one malformed
+  // upstream release cannot abort mirroring of the entire module.
+  current_release: z.unknown().optional(),
+  releases: z.array(z.unknown()).max(5000).optional(),
 });
 
 export interface ParsedPuppetUpstreamModule {
@@ -61,9 +63,13 @@ export interface ParsedPuppetUpstreamModule {
 
 /**
  * Parse an upstream module JSON document into the owner/name and the (deduped)
- * set of releases to mirror. `current_release` is folded in so a module whose
- * `releases` summaries lack `file_uri` still mirrors at least its current
- * release. Returns null when the document is not a recognizable module.
+ * set of releases to mirror. Releases are validated individually: malformed
+ * entries are dropped instead of failing the whole document, and an invalid
+ * `current_release` is ignored. `current_release` is folded in so a module
+ * whose `releases` summaries lack `file_uri` still mirrors at least its
+ * current release; when both carry the same version, the entry with a
+ * mirrorable `file_uri` wins. Returns null when the document is not a
+ * recognizable module.
  */
 export function parsePuppetUpstreamModule(value: unknown): ParsedPuppetUpstreamModule | null {
   const parsed = PuppetUpstreamModuleSchema.safeParse(value);
@@ -71,11 +77,20 @@ export function parsePuppetUpstreamModule(value: unknown): ParsedPuppetUpstreamM
   const slug = parsePuppetSlug(parsed.data.slug);
   if (!slug) return null;
   const byVersion = new Map<string, PuppetUpstreamRelease>();
-  if (parsed.data.current_release) {
-    byVersion.set(parsed.data.current_release.version, parsed.data.current_release);
+  const current = PuppetUpstreamReleaseSchema.safeParse(parsed.data.current_release);
+  if (current.success && current.data) {
+    byVersion.set(current.data.version, current.data);
   }
   for (const release of parsed.data.releases ?? []) {
-    if (!byVersion.has(release.version)) byVersion.set(release.version, release);
+    const candidate = PuppetUpstreamReleaseSchema.safeParse(release);
+    if (!candidate.success) continue;
+    const existing = byVersion.get(candidate.data.version);
+    // Prefer the entry that can actually be mirrored when versions collide:
+    // a field-poorer `current_release` summary must not displace a `releases[]`
+    // entry carrying `file_uri`.
+    if (!existing || (!existing.file_uri && candidate.data.file_uri)) {
+      byVersion.set(candidate.data.version, candidate.data);
+    }
   }
   return {
     owner: slug.owner,

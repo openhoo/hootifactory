@@ -59,7 +59,7 @@ export const WingetInstallerTypeSchema = z.enum([
   "wix",
   "burn",
   "pwa",
-  "portable",
+  "msstore",
 ]);
 
 export const WingetScopeSchema = z.enum(["user", "machine"]);
@@ -87,8 +87,8 @@ export const WingetPublishManifestSchema = z.strictObject({
   PackageVersion: WingetVersionSchema,
   Publisher: WingetIdentifierSegmentSchema,
   PackageName: WingetIdentifierSegmentSchema,
-  ShortDescription: z.string().max(10_000).optional(),
-  License: z.string().max(1_000).optional(),
+  ShortDescription: z.string().min(3).max(256).optional(),
+  License: z.string().min(3).max(512).optional(),
   Architecture: WingetArchitectureSchema.optional(),
   InstallerType: WingetInstallerTypeSchema.optional(),
   Scope: WingetScopeSchema.optional(),
@@ -108,8 +108,8 @@ export const WingetVersionMetaSchema = z.strictObject({
   scope: WingetScopeSchema.optional(),
   publisher: z.string().min(1).max(256),
   packageName: z.string().min(1).max(256),
-  shortDescription: z.string().max(10_000).optional(),
-  license: z.string().max(1_000).optional(),
+  shortDescription: z.string().min(3).max(256).optional(),
+  license: z.string().min(3).max(512).optional(),
   filename: WingetFilenameSchema,
 });
 

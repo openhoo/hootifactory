@@ -66,7 +66,11 @@ class ChefAdapterState {
   /** `GET /universe` — the dependency-resolution document over all live cookbooks. */
   async universe(req: Request, ctx: RegistryRequestContext): Promise<Response> {
     const names = await ctx.data.packages.listNames();
-    const universe: ChefUniverse = {};
+    // Prototype-less document: on a plain `{}`, storing under the key
+    // `"__proto__"` invokes the prototype setter instead of creating an own
+    // property, so a cookbook named `__proto__` would silently vanish from
+    // the serialized /universe body.
+    const universe: ChefUniverse = Object.create(null);
     // Codepoint ordering (not locale-sensitive `localeCompare`) so the ETag is
     // byte-stable across hosts/locales.
     for (const { name } of [...names].sort((a, b) =>
@@ -128,7 +132,11 @@ class ChefAdapterState {
   private async listItems(ctx: RegistryRequestContext): Promise<ChefCookbookListItem[]> {
     const names = await ctx.data.packages.listNames();
     const items: ChefCookbookListItem[] = [];
-    for (const { name } of [...names].sort((a, b) => a.name.localeCompare(b.name))) {
+    // Codepoint ordering (not locale-sensitive `localeCompare`) so the ETag is
+    // byte-stable across hosts/locales.
+    for (const { name } of [...names].sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    )) {
       const latest = await this.latestVersion(name, ctx);
       if (!latest) continue;
       items.push(

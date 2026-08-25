@@ -58,12 +58,13 @@ class PypiAdapterState {
     return textResponseWithEtag(req, entry.body, this.simpleRootHeaders(req, variant), entry.etag);
   }
 
-  simpleRootHeaders(req: Request, variant: SimpleRootVariant): Record<"content-type", string> {
+  simpleRootHeaders(req: Request, variant: SimpleRootVariant): Record<"content-type" | "vary", string> {
     return {
       "content-type":
         variant === "json"
           ? SIMPLE_JSON_CONTENT_TYPE
           : simpleHtmlContentType(req.headers.get("accept")),
+      vary: "Accept",
     };
   }
 
@@ -91,10 +92,12 @@ class PypiAdapterState {
     if (preferredSimpleResponse(req.headers.get("accept")) === "json") {
       return jsonResponseWithEtag(req, buildSimpleProjectJson(name, versions, files), {
         "content-type": SIMPLE_JSON_CONTENT_TYPE,
+        vary: "Accept",
       });
     }
     return textResponseWithEtag(req, renderProjectHtml(name, files), {
       "content-type": simpleHtmlContentType(req.headers.get("accept")),
+      vary: "Accept",
     });
   }
 

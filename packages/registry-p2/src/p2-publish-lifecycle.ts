@@ -49,6 +49,14 @@ export async function handleP2Publish(
 
   const scope = p2JarScope(kind, filename);
 
+  // The served filename maps (symbolicName, version) non-injectively ('_' is
+  // legal in both), so a different coordinate pair can derive an already-served
+  // filename. Jars are immutable per filename: reject re-publish, even of a
+  // tombstoned asset hidden by retention.
+  if (await ctx.data.assets.findByScope({ role: P2_JAR_KIND, scope, includeDeleted: true })) {
+    return { status: 409, body: { error: "artifact filename already exists" } };
+  }
+
   return publishImmutableVersionBlobMapped<P2PublishResult>(ctx, {
     package: { name: symbolicName },
     version,

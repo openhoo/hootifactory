@@ -48,13 +48,18 @@ function principalLabel(ctx: RegistryRequestContext): string {
 function presentedCredential(req: Request): string | null {
   const header = req.headers.get("authorization");
   if (!header) return null;
-  const [scheme, value] = header.split(" ", 2);
-  if (!scheme || !value) return null;
-  if (scheme.toLowerCase() === "bearer") return value;
+  // RFC 9110/7617 allow a run of SP between the auth-scheme and the
+  // credentials; the platform auth middleware parses the same shapes, so
+  // mirror it instead of splitting on the first space (a second space would
+  // leave an empty credential and reject a header the platform accepted).
+  const [, scheme = "", value = ""] = /^(\S+) +([\s\S]*)$/.exec(header) ?? [];
+  if (!scheme || !value.trim()) return null;
+  const credential = value.trim();
+  if (scheme.toLowerCase() === "bearer") return credential;
   if (scheme.toLowerCase() === "basic") {
     let decoded: string;
     try {
-      decoded = atob(value);
+      decoded = atob(credential);
     } catch {
       return null;
     }

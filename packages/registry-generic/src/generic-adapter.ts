@@ -80,6 +80,11 @@ class GenericAdapterState {
     const extraHeaders: Record<string, string> = {
       "x-checksum-sha256": meta.sha256,
       "x-checksum-sha512": meta.sha512,
+      // Generic paths are mutable addresses (a `PUT` overwrites whatever lives
+      // at the path), so the shared year-long immutable blob caching would hide
+      // a re-`PUT` from caches until max-age expires. `no-cache` still caches,
+      // but every reuse revalidates against the sha256 ETag (cheap 304s).
+      "cache-control": "no-cache",
     };
     if (meta.md5) extraHeaders["x-checksum-md5"] = meta.md5;
     // On a GET the blob is served as a raw ReadableStream, for which Bun strips an

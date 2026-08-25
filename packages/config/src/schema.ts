@@ -316,10 +316,13 @@ function databaseUrlUsesDevDefaultCredentials(value: string): boolean {
   try {
     const url = new URL(value);
     if (!/^postgres(ql)?:$/.test(url.protocol)) return false;
-    return (
-      decodeURIComponent(url.username) === DEV_DEFAULT_DATABASE_CREDENTIAL ||
-      decodeURIComponent(url.password) === DEV_DEFAULT_DATABASE_CREDENTIAL
-    );
+    return [url.username, url.password].some((component) => {
+      try {
+        return decodeURIComponent(component) === DEV_DEFAULT_DATABASE_CREDENTIAL;
+      } catch {
+        return component === DEV_DEFAULT_DATABASE_CREDENTIAL;
+      }
+    });
   } catch {
     return false;
   }

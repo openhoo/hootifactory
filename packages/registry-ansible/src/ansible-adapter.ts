@@ -1,6 +1,7 @@
 import {
   createRegistryAdapterPlugin,
   jsonResponseWithEtag,
+  type RegistryPackageVersionRow,
   type RegistryRequestContext,
   registryAdapter,
   serveRegistryBlob,
@@ -73,18 +74,70 @@ class AnsibleAdapterState {
     });
   }
 
+  /**
+   * `GET /api/v3/collections/` — the paginated index over every hosted
+   * collection, ordered by fully-qualified collection name.
+   */
+  async collectionsIndex(req: Request, ctx: RegistryRequestContext): Promise<Response> {
+    const pkgs = await ctx.data.packages.list();
+    const liveByPackageId =
+      pkgs.length > 0
+        ? await ctx.data.versions.listLiveForPackages(pkgs)
+        : new Map<string, RegistryPackageVersionRow[]>();
+    const collections = pkgs
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .flatMap((pkg) => {
+        const fqcn = splitFqcn(pkg.name);
+        if (!fqcn) return [];
+        const summary = buildCollectionSummary({
+          namespace: fqcn.namespace,
+          name: fqcn.name,
+          versions: this.storedRows(liveByPackageId.get(pkg.id) ?? []),
+          baseUrl: ctx.baseUrl,
+          mountPath: ctx.repo.mountPath,
+        });
+        // Packages without any live version are not listed.
+        return summary ? [summary] : [];
+      });
+    const url = new URL(req.url);
+    const limit = Math.max(
+      1,
+      parsePositiveInt(url.searchParams.get("limit"), DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT),
+    );
+    const offset = parsePositiveInt(url.searchParams.get("offset"), 0);
+    const count = collections.length;
+    const lastOffset = count === 0 ? 0 : Math.max(0, Math.floor((count - 1) / limit) * limit);
+    const base = `/${ctx.repo.mountPath}/api/v3/collections`;
+    // Shared page-link builder keeps first/previous/next/last in lockstep.
+    const link = (off: number) => `${base}/?limit=${limit}&offset=${off}`;
+    return jsonResponseWithEtag(req, {
+      meta: { count },
+      links: {
+        first: link(0),
+        previous: offset > 0 ? link(Math.max(0, offset - limit)) : null,
+        next: offset + limit < count ? link(offset + limit) : null,
+        last: link(lastOffset),
+      },
+      data: collections.slice(offset, offset + limit),
+    });
+  }
+
+  /** Convert live version rows into stored versions, dropping unparseable rows. */
+  private storedRows(rows: RegistryPackageVersionRow[]): AnsibleStoredVersion[] {
+    return rows.flatMap((row) => {
+      const metadata = parseAnsibleVersionMeta(row.metadata);
+      if (!metadata) return [];
+      return [{ version: row.version, metadata }];
+    });
+  }
+
   private async storedVersions(
     fqcn: string,
     ctx: RegistryRequestContext,
   ): Promise<AnsibleStoredVersion[]> {
     const pkg = await ctx.data.packages.findByName(fqcn);
     if (!pkg) return [];
-    const rows = await ctx.data.versions.listLive(pkg, { orderByCreated: "asc" });
-    return rows.flatMap((row) => {
-      const metadata = parseAnsibleVersionMeta(row.metadata);
-      if (!metadata) return [];
-      return [{ version: row.version, metadata }];
-    });
+    return this.storedRows(await ctx.data.versions.listLive(pkg, { orderByCreated: "asc" }));
   }
 
   /** `GET /api/v3/collections/:namespace/:name/` — the collection summary. */
@@ -135,7 +188,6 @@ class AnsibleAdapterState {
       namespace: ns.value,
       name: nm.value,
       versions,
-      baseUrl: ctx.baseUrl,
       mountPath: ctx.repo.mountPath,
       limit,
       offset,
@@ -292,7 +344,7 @@ const ansibleDefinition = registryAdapter("ansible")
       .capabilities("virtualizable")
       .errorResponseKind("errorsDetail")
       .compressible({
-        handlers: ["root", "v3Root", "summary", "versions", "version", "import"],
+        handlers: ["root", "v3Root", "collectionsIndex", "summary", "versions", "version", "import"],
         contentTypes: ["application/json"],
       }),
   )
@@ -333,6 +385,9 @@ const ansibleDefinition = registryAdapter("ansible")
     // Discovery prelude.
     route.get("/api/", "root").calls((state) => state.root()),
     route.get("/api/v3/", "v3Root").calls((state, { ctx }) => state.v3Root(ctx)),
+    route
+      .get("/api/v3/collections/", "collectionsIndex")
+      .calls((state, { req, ctx }) => state.collectionsIndex(req, ctx)),
     // Literal `artifacts`/`download` segments declared before the `:namespace`
     // catch-alls so they cannot be shadowed.
     route

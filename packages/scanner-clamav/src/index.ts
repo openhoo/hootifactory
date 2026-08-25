@@ -51,7 +51,9 @@ function clamAvFinding(name: string): NormalizedFinding {
 
 export function parseClamAvRestFindings(data: unknown): NormalizedFinding[] {
   const root = ClamAvRestSchema.safeParse(data);
-  if (!root.success) return [];
+  if (!root.success) {
+    throw new Error("clamav REST returned an unrecognized response shape");
+  }
   const body = root.data;
   const names = new Set<string>();
   for (const key of ["matches", "viruses", "signatures", "found"]) {

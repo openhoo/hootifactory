@@ -129,7 +129,7 @@ function goDependencyGraph(metadata: Record<string, unknown>): Record<string, st
   for (const rawLine of mod.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("//")) continue;
-    if (line === "require (") {
+    if (/^require\s*\($/.test(line)) {
       inRequireBlock = true;
       continue;
     }

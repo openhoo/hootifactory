@@ -20,13 +20,18 @@ import {
   readGemName,
   readGemVersionEntry,
 } from "./rubygems-compact-index";
-import { GEM_KIND, handleGemPush } from "./rubygems-publish-lifecycle";
-import { GemFilenameSchema, GemNameSchema, GemVersionSchema } from "./rubygems-validation";
+import { GEM_KIND, gemVersionKey, handleGemPush } from "./rubygems-publish-lifecycle";
+import {
+  GemFilenameSchema,
+  GemNameSchema,
+  GemVersionSchema,
+  isValidGemPlatform,
+} from "./rubygems-validation";
 
 const TEXT_PLAIN = { "content-type": "text/plain; charset=utf-8" } as const;
 const VERSIONS_CACHE_TTL_MS = 5_000;
 
-/** RubyGems: `.gem` push/yank + the compact-index protocol (`/versions`, `/info/<gem>`). */
+/** RubyGems: `.gem` push/yank/unyank + the compact-index protocol (`/versions`, `/info/<gem>`). */
 class RubygemsAdapterState {
   readonly versionsCache = repoResponseCache<string>({ ttlMs: VERSIONS_CACHE_TTL_MS });
 
@@ -41,9 +46,25 @@ class RubygemsAdapterState {
   }
 
   async yank(req: Request, ctx: RegistryRequestContext): Promise<Response> {
-    const { gemName, version } = await readYankParams(req);
+    return this.setVersionYanked(req, ctx, true);
+  }
+
+  async unyank(req: Request, ctx: RegistryRequestContext): Promise<Response> {
+    return this.setVersionYanked(req, ctx, false);
+  }
+
+  /** Yank or restore one version; the optional `platform` param targets native builds. */
+  async setVersionYanked(
+    req: Request,
+    ctx: RegistryRequestContext,
+    yanked: boolean,
+  ): Promise<Response> {
+    const { gemName, version, platform } = await readYankParams(req);
     if (!gemName || !version) {
       return new Response("gem_name and version are required", { status: 400 });
+    }
+    if (platform !== undefined && !isValidGemPlatform(platform)) {
+      return new Response("invalid gem platform", { status: 400 });
     }
     const name = parseRegistryInput(GemNameSchema, gemName, {
       code: "NAME_INVALID",
@@ -55,16 +76,19 @@ class RubygemsAdapterState {
     });
     const pkg = await ctx.data.packages.findByName(name);
     if (!pkg) throw Errors.notFound();
-    const row = await ctx.data.versions.findLive(pkg, parsedVersion);
+    const versionKey = gemVersionKey(parsedVersion, platform);
+    const row = await ctx.data.versions.findLive(pkg, versionKey);
     if (!row) throw Errors.notFound();
     const metadata = asJsonRecord(row.metadata) ?? {};
     const index = asJsonRecord(metadata.index) ?? {};
     await ctx.data.versions.updateMetadata(row, {
       ...metadata,
-      index: { ...index, yanked: true },
+      index: { ...index, yanked },
     });
     this.clearVersionsCache(ctx);
-    return new Response(`Yanked gem: ${name} (${parsedVersion})`, { status: 200 });
+    return new Response(`${yanked ? "Yanked" : "Unyanked"} gem: ${name} (${versionKey})`, {
+      status: 200,
+    });
   }
 
   async compactVersions(req: Request, ctx: RegistryRequestContext): Promise<Response> {
@@ -134,17 +158,21 @@ export function buildVersionsBody(rows: RegistryVersionMetadataRow[]): string {
   return buildVersionsFile(createdAt, summaries);
 }
 
-async function readYankParams(req: Request): Promise<{ gemName?: string; version?: string }> {
+async function readYankParams(
+  req: Request,
+): Promise<{ gemName?: string; version?: string; platform?: string }> {
   const url = new URL(req.url);
   let gemName = url.searchParams.get("gem_name") ?? undefined;
   let version = url.searchParams.get("version") ?? undefined;
-  if (!gemName || !version) {
-    // `gem yank` form-encodes the parameters in the DELETE body.
+  let platform = url.searchParams.get("platform") ?? undefined;
+  if (!gemName || !version || !platform) {
+    // `gem yank`/`gem yank --undo` form-encode the parameters in the DELETE/PUT body.
     const params = new URLSearchParams(await req.text().catch(() => ""));
     gemName = gemName ?? params.get("gem_name") ?? undefined;
     version = version ?? params.get("version") ?? undefined;
+    platform = platform ?? params.get("platform") ?? undefined;
   }
-  return { gemName, version };
+  return { gemName, version, platform };
 }
 
 function gemDependencyGraph(metadata: Record<string, unknown>): Record<string, string> {
@@ -184,6 +212,9 @@ const rubygemsDefinition = registryAdapter("rubygems")
   .routes((route) => [
     route.post("/api/v1/gems", "push").calls((state, { req, ctx }) => state.push(req, ctx)),
     route.delete("/api/v1/gems/yank", "yank").calls((state, { req, ctx }) => state.yank(req, ctx)),
+    route
+      .put("/api/v1/gems/unyank", "unyank")
+      .calls((state, { req, ctx }) => state.unyank(req, ctx)),
     route
       .get("/versions", "compactVersions")
       .calls((state, { req, ctx }) => state.compactVersions(req, ctx)),

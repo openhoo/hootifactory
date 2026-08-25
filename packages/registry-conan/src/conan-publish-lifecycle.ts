@@ -35,7 +35,10 @@ function mergeFiles(
   entry: ConanFileEntry,
 ): Record<string, ConanFileEntry> {
   const files = asJsonRecord(metadata.files) ?? {};
-  const out: Record<string, ConanFileEntry> = {};
+  // Prototype-less map: `filename` is an attacker-controlled route param, and
+  // a plain object literal would route a `__proto__` key through the inherited
+  // setter instead of storing it as an own property.
+  const out: Record<string, ConanFileEntry> = Object.create(null);
   for (const [name, value] of Object.entries(files)) {
     const record = asJsonRecord(value);
     if (record && typeof record.blobDigest === "string" && typeof record.sizeBytes === "number") {
@@ -116,6 +119,25 @@ export async function handleConanFileUpload(
         files: { [target.filename]: entry },
       },
       sizeBytes: bytes.byteLength,
+    });
+
+    // Serialize with concurrent creators: the fallback upsert replaces
+    // metadata wholesale, so two parallel first-uploads into a new revision
+    // would converge last-writer-wins on a single-file map. Re-running the
+    // locked union merge makes every writer's final write merge its entry into
+    // whatever row now exists.
+    await ctx.data.versions.patch<boolean>({
+      package: pkg,
+      version,
+      patch: (row) => {
+        if (!row || row.deletedAt) return { result: false };
+        const metadata = asJsonRecord(row.metadata) ?? {};
+        const files = mergeFiles(metadata, target.filename, entry);
+        return {
+          update: { metadata: { ...metadata, files }, sizeBytes: totalFileBytes(files) },
+          result: true,
+        };
+      },
     });
   }
 

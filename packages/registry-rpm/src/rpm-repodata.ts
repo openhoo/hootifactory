@@ -26,8 +26,17 @@ export interface BuiltPrimary {
   packageCount: number;
 }
 
+/**
+ * Escape text for inclusion in XML element/attribute content. Also strips code
+ * points forbidden by XML 1.0 (controls other than tab/LF/CR, lone surrogates,
+ * U+FFFE/U+FFFF): a publisher-supplied SUMMARY carrying one would otherwise be
+ * emitted literally and make primary.xml.gz not well-formed, breaking metadata
+ * refreshes for the whole repository.
+ */
 function escapeXml(value: string): string {
   return value
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: these are exactly the code points XML 1.0 forbids
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uD800-\uDFFF\uFFFE\uFFFF]/gu, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")

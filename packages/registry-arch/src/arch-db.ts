@@ -53,8 +53,8 @@ export function buildDescFile(entry: ArchDbEntry): string {
 /**
  * Split a path into ustar `name` (<=100 bytes) and `prefix` (<=155 bytes) parts
  * at a `/` boundary, as the ustar format requires for paths over 100 bytes.
- * Returns null when no split keeps both parts within their limits (i.e. the path
- * cannot be represented and must be rejected rather than silently truncated).
+ * Returns null when no split keeps both parts within their limits (the caller
+ * then represents the path via a pax extended header instead).
  */
 function ustarPathParts(name: string): { name: string; prefix: string } | null {
   const bytes = new TextEncoder().encode(name);
@@ -74,8 +74,23 @@ function ustarPathParts(name: string): { name: string; prefix: string } | null {
   return null;
 }
 
-/** A 512-byte ustar header for a regular file entry (`name` fits name+prefix). */
-function tarHeader(name: string, size: number): Uint8Array {
+/**
+ * A POSIX pax extended-header record (`<len> key=value\n`). The length prefix
+ * counts its own digits, so iterate until the encoding is self-consistent.
+ */
+function paxRecord(key: string, value: string): Uint8Array {
+  let len = key.length + value.length + 4;
+  let record = "";
+  for (;;) {
+    record = `${len} ${key}=${value}\n`;
+    if (record.length === len) break;
+    len = record.length;
+  }
+  return new TextEncoder().encode(record);
+}
+
+/** A 512-byte ustar header (`name` fits name+prefix; typeFlag '0' file / 'x' pax). */
+function tarHeader(name: string, size: number, typeFlag = 0x30): Uint8Array {
   const parts = ustarPathParts(name);
   if (!parts) {
     throw new Error(`arch db: entry path too long for ustar: ${name}`);
@@ -92,8 +107,8 @@ function tarHeader(name: string, size: number): Uint8Array {
   write("0000000\0", 116, 8); // gid
   write(`${size.toString(8).padStart(11, "0")}\0`, 124, 12); // size (octal)
   write("00000000000\0", 136, 12); // mtime — fixed at 0 for determinism
-  // type flag: '0' for a regular file.
-  header[156] = 0x30;
+  // Type flag: '0' regular file, 'x' pax extended header.
+  header[156] = typeFlag;
   write("ustar\0", 257, 6);
   write("00", 263, 2);
   // ustar `prefix` field carries the leading path component for long paths.
@@ -125,8 +140,26 @@ export function buildDbTar(entries: ArchDbEntry[]): Uint8Array<ArrayBuffer> {
     // No explicit directory entry: tar extractors create the parent dir from the
     // file path, and a bare `<pkgname>-<pkgver>/` name has no `/` to split on for
     // the ustar prefix field, so it can't be represented for long names anyway.
+    const path = `${entry.pkgname}-${entry.pkgver}/desc`;
     const desc = enc.encode(buildDescFile(entry));
-    chunks.push(tarHeader(`${entry.pkgname}-${entry.pkgver}/desc`, desc.length));
+    if (!ustarPathParts(path)) {
+      // `<pkgname>-<pkgver>` exceeds ustar's 155-byte prefix field and contains
+      // no `/` to split at. Emit a POSIX pax extended header carrying the real
+      // path — libarchive, which pacman reads sync DBs with, applies it
+      // transparently — followed by the member under a truncated-but-valid
+      // ustar name for readers without pax support.
+      const record = paxRecord("path", path);
+      const paxName = `PaxHeaders/${path.slice(0, path.indexOf("/")).slice(0, 89)}`;
+      chunks.push(tarHeader(paxName, record.length, 0x78));
+      chunks.push(record);
+      const paxPad = padTo512(record.length);
+      if (paxPad > 0) chunks.push(new Uint8Array(paxPad));
+    }
+    // With a pax header emitted above, the ustar member carries a truncated
+    // leading component; pax-aware readers substitute the real path.
+    const lead = path.slice(0, path.indexOf("/"));
+    const ustarName = ustarPathParts(path) ? path : `${lead.slice(0, 155)}/desc`;
+    chunks.push(tarHeader(ustarName, desc.length));
     chunks.push(desc);
     const pad = padTo512(desc.length);
     if (pad > 0) chunks.push(new Uint8Array(pad));

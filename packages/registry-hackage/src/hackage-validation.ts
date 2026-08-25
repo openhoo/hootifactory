@@ -101,8 +101,15 @@ export function parseCabal(text: string): CabalFields | null {
 
     // Fold continuation lines (indented deeper than this field) into the value.
     while (i + 1 < lines.length) {
-      const nextRaw = stripCabalComment(lines[i + 1] ?? "");
-      if (!nextRaw.trim()) break;
+      const raw = lines[i + 1] ?? "";
+      const nextRaw = stripCabalComment(raw);
+      if (!nextRaw.trim()) {
+        // A blank line closes the field's layout block; a wholly commented-out
+        // line is mere whitespace to cabal, so the block stays open.
+        if (!raw.trim()) break;
+        i++;
+        continue;
+      }
       const nextIndent = nextRaw.length - nextRaw.trimStart().length;
       if (nextIndent <= indent) break;
       value = `${value} ${nextRaw.trim()}`;

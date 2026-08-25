@@ -41,7 +41,7 @@ export interface WingetDefaultLocale {
   Publisher: string;
   PackageName: string;
   ShortDescription: string;
-  License?: string;
+  License: string;
 }
 
 export interface WingetManifestVersion {
@@ -105,8 +105,10 @@ export function buildWingetManifestVersion(input: {
       PackageLocale: WINGET_DEFAULT_LOCALE,
       Publisher: metadata.publisher,
       PackageName: metadata.packageName,
-      ShortDescription: metadata.shortDescription ?? "",
-      ...(metadata.license ? { License: metadata.license } : {}),
+      // WinGet-1.1.0 requires License and a >=3-char ShortDescription;
+      // serve spec-valid placeholders when a stored version omits them.
+      ShortDescription: metadata.shortDescription ?? "Not specified",
+      License: metadata.license ?? "Unknown",
     },
     Installers: [installer],
   };

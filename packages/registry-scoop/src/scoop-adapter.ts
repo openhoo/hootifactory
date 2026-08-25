@@ -54,12 +54,15 @@ interface CachedIndex {
  */
 class ScoopAdapterState {
   private readonly indexCache = new Map<string, CachedIndex>();
+  /** Bumped on invalidation so in-flight index builds skip caching stale snapshots. */
+  private readonly indexGenerations = new Map<string, number>();
 
   /** `GET /index.json` — `{<app>: {version}}` over live packages + their latest version. */
   async index(req: Request, ctx: RegistryRequestContext): Promise<Response> {
     const cached = this.indexCache.get(ctx.repo.id);
     if (cached) return textResponseWithEtag(req, cached.body, cached.headers, cached.etag);
 
+    const generation = this.indexGenerations.get(ctx.repo.id) ?? 0;
     const names = await ctx.data.packages.listNames();
     const index: Record<string, { version: string }> = {};
     // Codepoint ordering (not locale-sensitive `localeCompare`) so the ETag is
@@ -75,12 +78,14 @@ class ScoopAdapterState {
     const body = JSON.stringify(index) ?? "null";
     const headers = { "content-type": "application/json; charset=utf-8" };
     const etag = textEtag(body);
+    if ((this.indexGenerations.get(ctx.repo.id) ?? 0) !== generation) return textResponseWithEtag(req, body, headers, etag);
     this.rememberIndex(ctx.repo.id, { body, etag, headers });
     return textResponseWithEtag(req, body, headers, etag);
   }
 
   private clearIndexCache(ctx: RegistryRequestContext): void {
     this.indexCache.delete(ctx.repo.id);
+    this.indexGenerations.set(ctx.repo.id, (this.indexGenerations.get(ctx.repo.id) ?? 0) + 1);
   }
 
   private rememberIndex(key: string, value: CachedIndex): void {

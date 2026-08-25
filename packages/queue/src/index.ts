@@ -33,8 +33,8 @@ const defaultBossFactory: BossFactory = () =>
 export async function getBoss(factory: BossFactory = defaultBossFactory): Promise<PgBoss> {
   if (bossInstance) return bossInstance;
   if (!startPromise) {
+    const boss = factory();
     const starting = (async () => {
-      const boss = factory();
       boss.on("error", (err) => logger.error("pg-boss error", { error: err }));
       await withSpan("queue.start", {}, async () => {
         await boss.start();
@@ -54,6 +54,10 @@ export async function getBoss(factory: BossFactory = defaultBossFactory): Promis
     // on success above, so it never holds a half-started boss.)
     starting.catch(() => {
       if (startPromise === starting) startPromise = null;
+      // A rejection after start() succeeded leaves this boss's pool open and
+      // its supervise timers armed; stop it so failed attempts don't leak
+      // orphaned Postgres connections until the process exits.
+      void boss.stop().catch(() => {});
     });
   }
   return startPromise;

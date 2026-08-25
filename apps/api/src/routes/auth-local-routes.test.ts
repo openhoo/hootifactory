@@ -204,6 +204,8 @@ describe("local auth routes", () => {
     );
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
+    expect(res.headers.get("set-cookie")).toContain("hoot_session=");
+    expect(res.headers.get("set-cookie")).toContain("Max-Age=0");
   });
 
   test("me returns 401 for anonymous callers", async () => {

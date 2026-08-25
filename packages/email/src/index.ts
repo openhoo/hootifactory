@@ -81,9 +81,16 @@ export interface SmtpTransportConfig {
 }
 
 export function buildSmtpTransportOptions(config: SmtpTransportConfig) {
+  // A half-configured deployment would otherwise perform SMTP AUTH with an
+  // empty username or password, failing every send; reject it up front.
+  if (!config.user !== !config.password) {
+    throw new Error(
+      "Incomplete SMTP credentials: set both EMAIL_SMTP_USER and EMAIL_SMTP_PASSWORD, or neither",
+    );
+  }
   const auth =
-    config.user || config.password
-      ? { user: config.user ?? "", pass: config.password ?? "" }
+    config.user && config.password
+      ? { user: config.user, pass: config.password }
       : undefined;
   return {
     host: config.host,

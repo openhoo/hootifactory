@@ -99,7 +99,15 @@ export async function sendEmailOnce(job: EmailJob): Promise<void> {
   try {
     await sendEmail(job);
   } catch (err) {
-    await db.delete(emailDeliveries).where(and(ours, isNull(emailDeliveries.sentAt)));
+    try {
+      await db.delete(emailDeliveries).where(and(ours, isNull(emailDeliveries.sentAt)));
+    } catch (cleanupErr) {
+      logger.error("failed to roll back email delivery claim after send failure", {
+        deliveryKey: job.deliveryKey,
+        template: job.template,
+        error: cleanupErr,
+      });
+    }
     throw err;
   }
   await db.update(emailDeliveries).set({ sentAt: new Date() }).where(ours);

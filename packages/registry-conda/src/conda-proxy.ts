@@ -1,5 +1,6 @@
 import {
   mapWithBoundedConcurrency,
+  type RegistryPackageRow,
   type RegistryRequestContext,
   readBoundedBytes,
   upstreamFetch,
@@ -25,10 +26,19 @@ const CONDA_PROXY_MIRROR_CONCURRENCY = 4;
  * Upper bound on how many packages a single repodata refresh mirrors. A real
  * channel subdir (e.g. conda-forge `linux-64`) lists hundreds of thousands of
  * packages; without a cap one `repodata.json` fetch would try to download the
- * entire channel. The cap keeps a refresh bounded — subsequent refreshes pick
- * up packages not yet mirrored.
+ * entire channel. Already-stored versions are skipped before the cap applies,
+ * so the window advances across refreshes instead of always covering the same
+ * first N entries of the upstream document.
  */
 const CONDA_PROXY_MAX_PACKAGES = 500;
+
+/**
+ * Upper bound on one upstream `repodata.json` download. An upstream channel
+ * index is a remote READ, not an upload: large real subdirs exceed the global
+ * upload ceiling (`limits.maxUploadBytes`) many times over, so index reads get
+ * their own, larger budget.
+ */
+const CONDA_PROXY_MAX_REPODATA_BYTES = 512 * 1024 * 1024;
 
 /** Drop a trailing slash so we can join path segments predictably. */
 function trimTrailingSlash(base: string): string {
@@ -74,14 +84,64 @@ export async function handleCondaProxyIngest(
     if (kind && isJsonObject(record)) entries.push({ filename, kind, record });
   }
   if (entries.length === 0) return false;
-  const bounded = entries.slice(0, CONDA_PROXY_MAX_PACKAGES);
+
+  // Skip versions that are already stored locally and apply the per-refresh
+  // cap only to packages that still need mirroring: capping the raw document
+  // order instead would mirror the same first N entries on every refresh and
+  // never reach anything behind them.
+  const pkgByName = new Map<string, Promise<RegistryPackageRow | null>>();
+  const pending: typeof entries = [];
+  let confirmedExisting = 0;
+  for (const entry of entries) {
+    const identity = entryStorageIdentity(entry);
+    if (!identity) continue;
+    let pkgRequest = pkgByName.get(identity.index.name);
+    if (!pkgRequest) {
+      pkgRequest = ctx.data.packages.findByName(identity.index.name);
+      pkgByName.set(identity.index.name, pkgRequest);
+    }
+    const pkg = await pkgRequest;
+    if (pkg && (await ctx.data.versions.exists(pkg, identity.versionKey))) {
+      confirmedExisting += 1;
+      continue;
+    }
+    pending.push(entry);
+    if (pending.length >= CONDA_PROXY_MAX_PACKAGES) break;
+  }
+  if (pending.length === 0 && confirmedExisting === 0) return false;
 
   let mirrored = false;
-  await mapWithBoundedConcurrency(bounded, CONDA_PROXY_MIRROR_CONCURRENCY, async (entry) => {
+  await mapWithBoundedConcurrency(pending, CONDA_PROXY_MIRROR_CONCURRENCY, async (entry) => {
     const ok = await mirrorPackage({ subdir, base, upstreamHost, ...entry, ctx });
     if (ok) mirrored = true;
   });
-  return mirrored;
+  // A fully-mirrored scan is still a successful refresh: report it as one so
+  // the runtime keeps treating this repo as fresh instead of re-fetching the
+  // upstream index on every read.
+  return mirrored || confirmedExisting > 0;
+}
+
+/**
+ * Local storage coordinates a repodata entry mirrors to, or null when the
+ * entry can never be mirrored (unparsable filename or unusable record).
+ * Shared by the skip-existing scan above and `mirrorPackage` so both derive
+ * identical package/version identities.
+ */
+function entryStorageIdentity(input: {
+  filename: string;
+  kind: CondaPackageKind;
+  record: Record<string, unknown>;
+}): { index: CondaIndexJson; versionKey: string } | null {
+  const coords = parseCondaFilename(input.filename);
+  if (!coords) return null;
+  // Build the index.json from the upstream repodata record (it carries the same
+  // fields). Fall back to the filename coordinates for name/version/build.
+  const index = buildIndexFromRecord(input.record, coords);
+  if (!index) return null;
+  return {
+    index,
+    versionKey: condaVersionKey(index.version, index.build, input.kind),
+  };
 }
 
 interface UpstreamRepodata {
@@ -99,8 +159,28 @@ async function fetchUpstreamRepodata(
     headers: { accept: "application/json" },
   });
   if (!res?.ok) return null;
-  const read = await readBoundedBytes(res, ctx.limits.maxUploadBytes);
-  if (!read) return null;
+  // A declared body larger than the index budget is a truncation, not a miss:
+  // say so instead of silently mirroring an empty channel.
+  const declared = Number(res.headers.get("content-length") ?? 0);
+  if (Number.isFinite(declared) && declared > CONDA_PROXY_MAX_REPODATA_BYTES) {
+    await res.body?.cancel().catch(() => {});
+    ctx.log.warn("upstream repodata exceeds the index size limit", {
+      upstreamHost,
+      declaredBytes: declared,
+      maxBytes: CONDA_PROXY_MAX_REPODATA_BYTES,
+    });
+    return null;
+  }
+  const read = await readBoundedBytes(res, CONDA_PROXY_MAX_REPODATA_BYTES);
+  if (!read) {
+    // Covers both a mid-read connection failure and an unannounced body that
+    // crossed the bound; either way this subdir cannot be mirrored now.
+    ctx.log.warn("upstream repodata read failed or exceeded the index size limit", {
+      upstreamHost,
+      maxBytes: CONDA_PROXY_MAX_REPODATA_BYTES,
+    });
+    return null;
+  }
   let json: unknown;
   try {
     json = JSON.parse(new TextDecoder().decode(read.bytes));
@@ -123,15 +203,10 @@ async function mirrorPackage(input: {
   ctx: RegistryRequestContext;
 }): Promise<boolean> {
   const { subdir, base, upstreamHost, filename, kind, record, ctx } = input;
-  const coords = parseCondaFilename(filename);
-  if (!coords) return false;
+  const identity = entryStorageIdentity({ filename, kind, record });
+  if (!identity) return false;
 
-  // Build the index.json from the upstream repodata record (it carries the same
-  // fields). Fall back to the filename coordinates for name/version/build.
-  const index = buildIndexFromRecord(record, coords);
-  if (!index) return false;
-
-  const versionKey = condaVersionKey(index.version, index.build, kind);
+  const { index, versionKey } = identity;
   const existing = await ctx.data.packages.findByName(index.name);
   if (existing && (await ctx.data.versions.exists(existing, versionKey))) return true;
 

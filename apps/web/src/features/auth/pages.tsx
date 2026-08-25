@@ -89,8 +89,12 @@ export function LoginPage() {
       if (mode === "login") await api.login(username, password);
       else await api.register(username, email, password);
     },
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: ["me"] });
+    onSuccess: () => {
+      // The login route unmounts AppShell, so the previous account's queries are
+      // inactive and invalidation alone would not refetch them; drop the whole
+      // cache (and persisted org selection) like logout does.
+      localStorage.removeItem("hoot_org");
+      qc.clear();
       navigate({ to: "/" });
     },
     onError: (e) => setError(apiErrorMessage(e)),
@@ -265,7 +269,16 @@ export function ForgotPasswordPage() {
 export function ResetPasswordPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
-  const token = new URLSearchParams(window.location.search).get("token") ?? "";
+  // Freeze the token once, then scrub it from the URL so it stops leaking via
+  // browser history, proxy logs, and same-origin referrers.
+  const [token] = useState(() => new URLSearchParams(window.location.search).get("token") ?? "");
+  useEffect(() => {
+    if (!token || !window.location.search.includes("token=")) return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("token");
+    window.history.replaceState(null, "", url);
+  }, [token]);
+
   const submit = useMutation({
     mutationFn: () => api.confirmPasswordReset(token, password),
     onSuccess: () => window.location.assign("/login?notice=password_reset"),

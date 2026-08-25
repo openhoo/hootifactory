@@ -36,11 +36,39 @@ export interface GenericStoreResult {
 }
 
 /**
+ * Serializes `handleGenericStore` calls for one repo+path within this process.
+ * `upsertPackageVersionWithBlobRef` releases exactly the caller-passed
+ * `previousDigest` under its row lock, so a live-version read taken outside
+ * that lock can go stale under concurrent PUTs and leak the losing writer's
+ * freshly created CAS ref (its bytes are then never GC'd and stay charged to
+ * the org quota). Gates always settle, so the queued chain never rejects;
+ * keys drain once the last waiter finishes.
+ */
+const storeLocks = new Map<string, Promise<unknown>>();
+
+async function withStoreLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const tail = storeLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const queued = tail.then(() => gate);
+  storeLocks.set(key, queued);
+  await tail;
+  try {
+    return await run();
+  } finally {
+    release();
+    if (storeLocks.get(key) === queued) storeLocks.delete(key);
+  }
+}
+
+/**
  * Upload a raw blob at `path`. Paths are *mutable* addresses, so a re-`PUT`
  * overwrites the live blob: we look up the existing live version, pass its blob
  * digest as `previousDigest` so the old CAS ref is released, and upsert the
  * single `current` version (with the derived sha256/sha512 metadata) that the
- * read route + index resolve against.
+ * read route + index resolve against. Concurrent PUTs to one path are
+ * serialized (`withStoreLock`) so that lookup cannot go stale between the
+ * read and the upsert commit.
  */
 export async function handleGenericStore(
   path: string,
@@ -67,40 +95,45 @@ export async function handleGenericStore(
     contentType: mediaType,
   });
 
-  // `path` is the package name; `current` is the single live version.
-  const pkg = await ctx.data.packages.findOrCreate({ name: path });
-  const existing = await ctx.data.versions.findLive(pkg, GENERIC_VERSION);
-  const previousMeta = existing ? parseGenericVersionMeta(existing.metadata) : null;
-  const previousDigest = previousMeta?.blobDigest ?? null;
+  // Paths forbid control bytes and repo ids are opaque server ids, so this
+  // pair is an unambiguous lock key. Everything between the live-version
+  // lookup and the upsert must share the lock or the release decision races.
+  return withStoreLock(`${ctx.repo.id}\u0000${path}`, async () => {
+    // `path` is the package name; `current` is the single live version.
+    const pkg = await ctx.data.packages.findOrCreate({ name: path });
+    const existing = await ctx.data.versions.findLive(pkg, GENERIC_VERSION);
+    const previousMeta = existing ? parseGenericVersionMeta(existing.metadata) : null;
+    const previousDigest = previousMeta?.blobDigest ?? null;
 
-  const { stored } = await ctx.data.versions.upsertWithBlobRef({
-    package: pkg,
-    version: GENERIC_VERSION,
-    metadata: meta,
-    sizeBytes: data.length,
-    scan: {
-      name: path,
+    const { stored } = await ctx.data.versions.upsertWithBlobRef({
+      package: pkg,
       version: GENERIC_VERSION,
-      mediaType,
-    },
-    blob: {
-      data,
-      kind: GENERIC_BLOB_KIND,
-      scope,
-      mediaType,
-      previousDigest,
-      asset: {
-        role: GENERIC_ASSET_ROLE,
-        scope,
-        path,
+      metadata: meta,
+      sizeBytes: data.length,
+      scan: {
+        name: path,
+        version: GENERIC_VERSION,
         mediaType,
-        metadata: { path, md5, sha256, sha512 },
       },
-    },
-  });
-  if (stored.digest !== blobDigest) {
-    throw new Error("stored generic blob digest mismatch");
-  }
+      blob: {
+        data,
+        kind: GENERIC_BLOB_KIND,
+        scope,
+        mediaType,
+        previousDigest,
+        asset: {
+          role: GENERIC_ASSET_ROLE,
+          scope,
+          path,
+          mediaType,
+          metadata: { path, md5, sha256, sha512 },
+        },
+      },
+    });
+    if (stored.digest !== blobDigest) {
+      throw new Error("stored generic blob digest mismatch");
+    }
 
-  return { path, meta, created: existing === null };
+    return { path, meta, created: existing === null };
+  });
 }

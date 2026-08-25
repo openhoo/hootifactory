@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Users } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState, Field, Pill, SubmitButton } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -30,6 +30,13 @@ export function UsersSection({
   const canCreateUsers = has("user.create");
   const canResetPasswords = has("user.reset_password");
   const canDeactivateUsers = has("user.deactivate");
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [newUser, setNewUser] = useState({
     username: "",
     email: "",
@@ -67,12 +74,17 @@ export function UsersSection({
   });
 
   const resetPassword = useMutation({
-    mutationFn: (userId: string) => api.resetUserPassword(userId, "temporary"),
-    onSuccess: (result) => {
+    mutationFn: ({ userId }: { userId: string }) => api.resetUserPassword(userId, "temporary"),
+    onSuccess: (result, { userId }) => {
+      const requestedUserStillListed =
+        mountedRef.current && usersQ.data?.users.some((candidate) => candidate.id === userId);
+      if (!requestedUserStillListed) return;
       onTemporaryPassword(result.temporaryPassword ?? "");
       toast.success("Password reset");
     },
-    onError: (error) => toast.error(apiErrorMessage(error)),
+    onError: (error) => {
+      if (mountedRef.current) toast.error(apiErrorMessage(error));
+    },
   });
 
   return (
@@ -160,8 +172,8 @@ export function UsersSection({
                     <Button
                       variant="ghost"
                       size="sm"
-                      disabled={!canResetPasswords}
-                      onClick={() => resetPassword.mutate(user.id)}
+                      disabled={!canResetPasswords || resetPassword.isPending}
+                      onClick={() => resetPassword.mutate({ userId: user.id })}
                     >
                       Reset
                     </Button>

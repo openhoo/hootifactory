@@ -130,7 +130,7 @@ class CargoAdapterState {
 function cargoDependencyGraph(metadata: Record<string, unknown>): Record<string, string> {
   const parsed = parseCargoVersionMeta(metadata);
   if (!parsed) return {};
-  return Object.fromEntries(parsed.index.deps.map((dep) => [dep.name, dep.req]));
+  return Object.fromEntries(parsed.index.deps.map((dep) => [dep.package ?? dep.name, dep.req]));
 }
 
 const cargoDefinition = registryAdapter("cargo")

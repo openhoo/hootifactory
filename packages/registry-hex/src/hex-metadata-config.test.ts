@@ -52,6 +52,11 @@ describe("Hex metadata.config parser", () => {
     expect(parsed.name).toBe("demo");
   });
 
+  test("decodes Erlang escape sequences inside a binary", () => {
+    const text = '{<<"description">>,<<"line1\\nline2\\ttab\\r">>}.';
+    expect(parseHexMetadataConfig(text).description).toBe("line1\nline2\ttab\r");
+  });
+
   test("returns an empty object for unrelated text", () => {
     expect(parseHexMetadataConfig("garbage without terms")).toEqual({});
     expect(parseHexMetadataConfig("")).toEqual({});

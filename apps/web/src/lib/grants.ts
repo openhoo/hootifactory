@@ -3,9 +3,11 @@ import type { TokenGrant } from "@/lib/api";
 /**
  * Whether a permission is scoped to a repository pattern (repository/package/
  * artifact/policy actions), versus an org-wide action. Shared by the token and
- * access-control forms so the scope rule can't drift between them.
+ * access-control forms so the scope rule can't drift between them. Creation is
+ * authorized against the organization, so `repository.create` is org-wide too.
  */
 export function grantNeedsRepository(permission: string): boolean {
+  if (permission === "repository.create") return false;
   return (
     permission.startsWith("repository.") ||
     permission.startsWith("package.") ||
@@ -14,11 +16,17 @@ export function grantNeedsRepository(permission: string): boolean {
   );
 }
 
-/** Human-readable "permission (scope)" label for a single grant. */
+/** Human-readable "permission (scope, …)" label for a single grant. */
 export function grantLabel(grant: TokenGrant): string {
-  const scope =
-    grant.repository ?? grant.package ?? grant.artifact ?? grant.policy ?? grant.tokenTarget;
-  return scope ? `${grant.permission} (${scope})` : grant.permission;
+  const scopes = [
+    grant.repository,
+    grant.package,
+    grant.artifact,
+    grant.policy,
+    grant.tokenTarget,
+    grant.tokenId,
+  ].filter((scope) => scope !== undefined);
+  return scopes.length > 0 ? `${grant.permission} (${scopes.join(", ")})` : grant.permission;
 }
 
 /** Summarize a token's grants as a single "; "-joined string. */

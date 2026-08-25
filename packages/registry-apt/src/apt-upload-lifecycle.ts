@@ -1,9 +1,15 @@
-import type { RegistryRequestContext } from "@hootifactory/registry";
+import type { RegistryRequestContext, RegistryStoredBlob } from "@hootifactory/registry";
+import { isValidArch } from "./apt-validation";
 import { parseControlFields, parseDepends } from "./control-stanza";
 import { parseDeb } from "./deb-parse";
 
 /** Blob/asset kind for stored `.deb` files; the scope is the pool path. */
 export const APT_DEB_KIND = "apt_deb";
+
+/** Debian package name: lowercase alnum start, then alnum/`+`/`.`/`-`, policy-bound length. */
+const PACKAGE_NAME_RE = /^[a-z0-9][a-z0-9+.-]{0,127}$/;
+/** Debian version charset bound: alnum plus epoch/upstream/revision punctuation. */
+const PACKAGE_VERSION_RE = /^[A-Za-z0-9.+~:-]{1,128}$/;
 
 export async function handleAptUpload(input: {
   poolPath: string;
@@ -29,8 +35,17 @@ export async function handleAptUpload(input: {
   const name = fields.Package;
   const version = fields.Version;
   const architecture = fields.Architecture;
-  if (!name || !version || !architecture) {
-    return new Response("control is missing Package/Version/Architecture", { status: 422 });
+  if (
+    !name ||
+    !version ||
+    !architecture ||
+    !PACKAGE_NAME_RE.test(name) ||
+    !PACKAGE_VERSION_RE.test(version) ||
+    !isValidArch(architecture)
+  ) {
+    return new Response("control is missing or has invalid Package/Version/Architecture", {
+      status: 422,
+    });
   }
 
   if (
@@ -39,51 +54,63 @@ export async function handleAptUpload(input: {
     return new Response("pool file already exists", { status: 409 });
   }
 
-  const stored = await ctx.data.content.storeBlobWithRef({
-    data: bytes,
-    kind: APT_DEB_KIND,
-    scope: poolPath,
-    mediaType: "application/vnd.debian.binary-package",
-  });
-  const pkg = await ctx.data.packages.findOrCreate({ name });
-  await ctx.data.versions.upsert({
-    package: pkg,
-    version,
-    metadata: {
-      architecture,
-      deps: parseDepends(fields.Depends),
-      suite,
-      component,
-      debDigest: stored.digest,
-    },
-    sizeBytes: bytes.byteLength,
-  });
-  await ctx.data.assets.upsert({
-    digest: stored.digest,
-    blobRefId: stored.blobRefId,
-    role: APT_DEB_KIND,
-    scope: poolPath,
-    path: poolPath,
-    mediaType: "application/vnd.debian.binary-package",
-    sizeBytes: bytes.byteLength,
-    package: pkg,
-    metadata: {
-      controlText: parsed.info.controlText,
-      md5: parsed.info.md5,
-      sha256: parsed.info.sha256,
-      debSize: bytes.byteLength,
-      package: name,
-      version,
-      architecture,
-      suite,
-      component,
-    },
-    scanInput: {
-      digest: stored.digest,
-      name,
-      version,
+  let stored: RegistryStoredBlob | undefined;
+  try {
+    stored = await ctx.data.content.storeBlobWithRef({
+      data: bytes,
+      kind: APT_DEB_KIND,
+      scope: poolPath,
       mediaType: "application/vnd.debian.binary-package",
-    },
-  });
+    });
+    const pkg = await ctx.data.packages.findOrCreate({ name });
+    await ctx.data.versions.upsert({
+      package: pkg,
+      version,
+      metadata: {
+        architecture,
+        deps: parseDepends(fields.Depends),
+        suite,
+        component,
+        debDigest: stored.digest,
+      },
+      sizeBytes: bytes.byteLength,
+    });
+    await ctx.data.assets.upsert({
+      digest: stored.digest,
+      blobRefId: stored.blobRefId,
+      role: APT_DEB_KIND,
+      scope: poolPath,
+      path: poolPath,
+      mediaType: "application/vnd.debian.binary-package",
+      sizeBytes: bytes.byteLength,
+      package: pkg,
+      metadata: {
+        controlText: parsed.info.controlText,
+        md5: parsed.info.md5,
+        sha256: parsed.info.sha256,
+        debSize: bytes.byteLength,
+        package: name,
+        version,
+        architecture,
+        suite,
+        component,
+      },
+      scanInput: {
+        digest: stored.digest,
+        name,
+        version,
+        mediaType: "application/vnd.debian.binary-package",
+      },
+    });
+  } catch (err) {
+    // Compensate the just-created blob ref so a failed upload cannot leak its
+    // CAS object and storage charge (mirrors handlePypiUpload).
+    if (stored?.refCreated) {
+      await ctx.data.content
+        .releaseBlobRef({ digest: stored.digest, kind: APT_DEB_KIND, scope: poolPath })
+        .catch(() => {});
+    }
+    throw err;
+  }
   return new Response(null, { status: 201 });
 }

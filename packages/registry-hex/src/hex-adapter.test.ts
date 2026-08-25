@@ -342,7 +342,7 @@ describe("Hex adapter", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       version: "1.2.3",
-      url: "https://registry.example.test/hex/private/tarballs/demo-1.2.3.tar",
+      url: "https://registry.example.test/hex/private/api/packages/demo/releases/1.2.3",
       has_docs: false,
       checksum: OUTER,
       inner_checksum: INNER,

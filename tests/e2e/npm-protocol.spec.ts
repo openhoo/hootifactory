@@ -245,8 +245,10 @@ test.describe("npm protocol publish validation", () => {
     const deleteLatest = await owner.ctx.delete(
       `/${repo.mountPath}/-/package/${pkg}/dist-tags/latest`,
     );
-    expect(deleteLatest.status()).toBe(200);
+    expect(deleteLatest.status()).toBe(403);
     packages = await (await owner.ctx.get(`/api/v1/repositories/${repo.id}/packages`)).json();
-    expect(packages.data.find((p: { name: string }) => p.name === pkg)?.latestVersion).toBeNull();
+    expect(packages.data.find((p: { name: string }) => p.name === pkg)?.latestVersion).toBe(
+      "1.1.0",
+    );
   });
 });

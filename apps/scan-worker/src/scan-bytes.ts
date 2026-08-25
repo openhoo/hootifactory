@@ -83,6 +83,10 @@ async function scanStoredByteStream(
     return consumers.flatMap((consumer) => consumer.findings());
   } catch (err) {
     out?.destroy();
+    // Releasing the lock merely detaches this consumer; it does NOT cancel the
+    // underlying blob stream, so a failed attempt would otherwise keep the
+    // source download (and its socket) alive while a retry starts a second one.
+    await reader.cancel().catch(() => {});
     throw err;
   } finally {
     reader.releaseLock();
@@ -118,12 +122,23 @@ export async function scanStoredBytes(input: StoredByteScanInput): Promise<Store
 
     const streamConsumers = streamConsumersFor(scannerRuntime.scanners);
     const contentScanners = scannerRuntime.scanners.filter(
-      (s) => s.available && s.plugin.capabilities.inputKind === "content",
+      (s) => s.plugin.capabilities.inputKind === "content",
     );
-    const shouldRunContentScanners = contentScanners.length > 0;
+    const availableContentScanners = contentScanners.filter((s) => s.available);
+    // Availability is probed only once at startup (resolveScanners), so an
+    // unavailable content scanner never runs and never shows up in the
+    // runContentScanners error list below. Treating only RUNTIME failures as
+    // coverage loss would silently drop gating coverage for the whole process
+    // lifetime (ClamAV unavailable at boot while Grype runs: enforce-mode would
+    // serve artifacts with zero malware scanning). Collect unavailable content
+    // scanners here so the coverage gate fails closed on them too.
+    const unavailableContentScanners = contentScanners
+      .filter((s) => !s.available)
+      .map((s) => ({ scanner: s.plugin.id, error: new Error(`${s.plugin.id} is unavailable`) }));
+    const shouldRunContentScanners = availableContentScanners.length > 0;
     span.setAttributes({
       "scan.content.available": shouldRunContentScanners,
-      "scan.content.scanners": contentScanners.map((s) => s.plugin.id).join(","),
+      "scan.content.scanners": availableContentScanners.map((s) => s.plugin.id).join(","),
     });
     if (shouldFailForMissingExternalScanner(scannerRuntime)) {
       const message = unavailableExternalScannerMessage(scannerRuntime);
@@ -132,7 +147,7 @@ export async function scanStoredBytes(input: StoredByteScanInput): Promise<Store
       });
       logger.warn("external scanner runtime unavailable", {
         cliRuntime: scannerRuntime.options.cliRuntime ?? "docker",
-        contentScanners: contentScanners.map((s) => s.plugin.id),
+        contentScanners: availableContentScanners.map((s) => s.plugin.id),
       });
       throw new Error(message);
     }
@@ -179,19 +194,20 @@ export async function scanStoredBytes(input: StoredByteScanInput): Promise<Store
           });
         }
         // Stay fail-closed. A single sibling success must NOT mask a failure that
-        // dropped gating coverage: if a FAILED scanner was the only source of a
-        // gating finding type (e.g. ClamAV is the sole `malware` source while
-        // Grype/Trivy emit `vuln`), the artifact would be marked clean and bypass
-        // the enforce-mode malware gate. Throwing keeps it pending/blocked so the
-        // job retries with the dropped scanner restored.
-        const uncovered = uncoveredGatingFindingTypes(contentScanners, external.errors);
+        // dropped gating coverage: if a FAILED (or startup-unavailable) scanner was
+        // the only source of a gating finding type (e.g. ClamAV is the sole
+        // `malware` source while Grype/Trivy emit `vuln`), the artifact would be
+        // marked clean and bypass the enforce-mode malware gate. Throwing keeps it
+        // pending/blocked so the job retries with the dropped scanner restored.
+        const coverageFailures = [...external.errors, ...unavailableContentScanners];
+        const uncovered = uncoveredGatingFindingTypes(contentScanners, coverageFailures);
         if (uncovered.length > 0) {
           span.setAttribute("scan.content.uncovered_finding_types", uncovered.join(","));
           throw new Error(
-            `content scanner(s) failed, dropping gating coverage for ${uncovered.join(", ")}: ${external.errors
+            `content scanner(s) failed or were unavailable, dropping gating coverage for ${uncovered.join(", ")}: ${coverageFailures
               .map((e) => e.scanner)
               .join(", ")}`,
-            { cause: external.errors[0]?.error },
+            { cause: coverageFailures[0]?.error },
           );
         }
         // Even when no gating type was dropped, every attempted scanner failing means

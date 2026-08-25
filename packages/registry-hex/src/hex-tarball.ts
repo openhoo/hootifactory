@@ -24,11 +24,19 @@ export interface HexTarballParts {
   innerChecksum: string | null;
 }
 
+/**
+ * Upper bound on tar headers walked per member lookup. A real Hex tarball has
+ * exactly 4 members; the cap only matters for crafted input, where a header
+ * whose octal size field parses negative makes the scanner revisit the same
+ * block forever — and this runs synchronously inside the publish handler.
+ */
+const MAX_TAR_ENTRIES = 64;
+
 /** Extract the `metadata.config` text and `CHECKSUM` from a Hex release tarball. */
 export function readHexTarball(tarball: Uint8Array): HexTarballParts | null {
-  const metadata = readTarEntry(tarball, "metadata.config");
+  const metadata = readTarEntry(tarball, "metadata.config", { maxEntries: MAX_TAR_ENTRIES });
   if (!metadata) return null;
-  const checksum = readTarEntry(tarball, "CHECKSUM");
+  const checksum = readTarEntry(tarball, "CHECKSUM", { maxEntries: MAX_TAR_ENTRIES });
   const innerChecksum = checksum ? new TextDecoder().decode(checksum).trim().toLowerCase() : null;
   return {
     metadataConfig: new TextDecoder().decode(metadata),

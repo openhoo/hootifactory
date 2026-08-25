@@ -10,12 +10,14 @@ export function isValidAlpineName(name: string): boolean {
 }
 
 /**
- * Alpine versions are `pkgver-r<pkgrel>` (e.g. `1.2.3-r0`, `2.0_alpha1-r4`). We
- * accept the broad character set apk uses (digits, dots, `+_~`, letters, and the
- * `-r` release suffix) without trying to fully model apkv ordering.
+ * Alpine versions are `pkgver[-r<pkgrel>]` (e.g. `1.2.3-r0`, `2.0_alpha1-r4`).
+ * We accept the broad character set apk uses (digits, dots, letters, `+_~`)
+ * plus the `-r` release suffix, without modeling apkv ordering. Dashes are
+ * allowed only in that suffix: apk clients fetch `<name>-<version>.apk`, so an
+ * inner dash would make filename resolution ambiguous against the package name.
  */
 export function isValidAlpineVersion(version: string): boolean {
-  return version.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9+._~-]*$/.test(version);
+  return version.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9+._~]*(?:-r[0-9]+)?$/.test(version);
 }
 
 /**

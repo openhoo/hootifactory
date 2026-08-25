@@ -76,6 +76,23 @@ type Term = string | boolean | Term[] | { proplist: Map<string, Term> };
  */
 const MAX_TERM_DEPTH = 64;
 
+/**
+ * Erlang binary escapes emitted by term formatting (`~p`). Escapes not listed
+ * here (`\"`, `\'`, `\\`, octal, `\x{...}`) fall through to their literal
+ * escaped character so unmodeled input can never crash the parser.
+ */
+const BINARY_ESCAPES: Record<string, string> = {
+  b: "\b",
+  d: "\x7f",
+  e: "\x1b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  s: " ",
+  t: "\t",
+  v: "\v",
+};
+
 /** Parse a single Erlang binary literal `<<"...">>` at the cursor, or null. */
 function parseBinary(c: Cursor): string | null {
   if (!c.text.startsWith('<<"', c.pos)) return null;
@@ -85,8 +102,8 @@ function parseBinary(c: Cursor): string | null {
     const ch = c.text[c.pos];
     if (ch === "\\") {
       const next = c.text[c.pos + 1];
-      out += next ?? "";
-      c.pos += 2;
+      if (next === undefined) break;
+      out += BINARY_ESCAPES[next] ?? next;
       continue;
     }
     if (ch === '"') break;

@@ -43,6 +43,20 @@
       "when": 1781205047805,
       "tag": "0005_scan_outbox_telemetry",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1781291447805,
+      "tag": "0006_reap_committed_closed_sessions",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1781377847805,
+      "tag": "0007_registry_asset_scope_uniqueness",
+      "breakpoints": true
     }
   ]
 }

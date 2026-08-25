@@ -71,7 +71,10 @@ export const HexReleaseMetadataSchema = z.object({
   description: z.string().max(8192).optional(),
   licenses: z.array(z.string().max(256)).max(64).optional(),
   build_tools: z.array(z.string().max(128)).max(64).optional(),
-  requirements: z.record(z.string(), HexRequirementSchema).optional(),
+  requirements: z
+    .record(z.string().max(128), HexRequirementSchema)
+    .refine((r) => Object.keys(r).length <= 512, "too many requirements")
+    .optional(),
 });
 
 export type HexReleaseMetadata = z.output<typeof HexReleaseMetadataSchema>;

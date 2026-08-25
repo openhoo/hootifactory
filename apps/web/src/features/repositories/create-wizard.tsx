@@ -181,7 +181,7 @@ export function CreateRepositoryWizard({
     onSuccess: async (res) => {
       await qc.invalidateQueries({ queryKey: ["repos", selected?.id] });
       toast.success(`Repository “${res.repository.name}” created`);
-      onOpenChange(false);
+      handleOpenChange(false);
     },
     onError: (e) => {
       setServerError(apiErrorMessage(e));

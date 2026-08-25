@@ -12,6 +12,8 @@ const TAR_NAME_OFFSET = 0;
 const TAR_NAME_LENGTH = 100;
 const TAR_SIZE_OFFSET = 124;
 const TAR_SIZE_LENGTH = 12;
+const TAR_PREFIX_OFFSET = 345;
+const TAR_PREFIX_LENGTH = 155;
 
 /**
  * Cap the gunzipped sdist tar so a decompression bomb (a tiny gzip expanding to
@@ -46,13 +48,26 @@ export function extractCabalFromSdist(
 
 const encoder = new TextEncoder();
 
-/** Write one USTAR header + padded data block for a file member into `out`. */
+/**
+ * Write one USTAR header + padded data block for a file member into `out`.
+ * Paths longer than the 100-byte name field are split at a `/` so the leading
+ * directories fit the 155-byte USTAR prefix field; a path that cannot be split
+ * legally throws instead of being truncated into a corrupt member name.
+ */
 function pushTarEntry(out: number[], name: string, data: Uint8Array): void {
   const header = new Uint8Array(TAR_BLOCK);
-  const nameBytes = encoder.encode(name);
-  // Names longer than 100 bytes would need the USTAR prefix split; index paths
-  // (`<name>/<version>/<name>.cabal`) stay well within 100 bytes for our limits.
-  header.set(nameBytes.subarray(0, TAR_NAME_LENGTH), TAR_NAME_OFFSET);
+  let nameBytes: Uint8Array<ArrayBufferLike> = encoder.encode(name);
+  if (nameBytes.length > TAR_NAME_LENGTH) {
+    const split = splitUstarPath(nameBytes);
+    if (!split) {
+      throw new Error(
+        `tar member path exceeds USTAR limits (${nameBytes.length} bytes): ${name}`,
+      );
+    }
+    header.set(split.prefix, TAR_PREFIX_OFFSET);
+    nameBytes = split.name;
+  }
+  header.set(nameBytes, TAR_NAME_OFFSET);
   writeOctal(header, 8, 100, 0o644); // mode
   writeOctal(header, 8, 108, 0); // uid
   writeOctal(header, 8, 116, 0); // gid
@@ -81,6 +96,23 @@ function pushTarEntry(out: number[], name: string, data: Uint8Array): void {
 function writeOctal(header: Uint8Array, len: number, offset: number, value: number): void {
   const str = `${value.toString(8).padStart(len - 1, "0")}\0`;
   header.set(encoder.encode(str), offset);
+}
+
+/**
+ * Split an encoded path at a `/` so the suffix fits the 100-byte USTAR name
+ * field and the prefix fits the 155-byte prefix field (readers rejoin them as
+ * `prefix/name`). Returns null when no legal split point exists.
+ */
+function splitUstarPath(path: Uint8Array): { prefix: Uint8Array; name: Uint8Array } | null {
+  // Smallest split point whose suffix still fits the name field.
+  const lowest = Math.max(0, path.length - TAR_NAME_LENGTH);
+  const highest = Math.min(TAR_PREFIX_LENGTH, path.length - 1);
+  for (let i = lowest; i <= highest; i++) {
+    if (path[i] === 0x2f /* / */ && i < path.length - 1) {
+      return { prefix: path.subarray(0, i), name: path.subarray(i + 1) };
+    }
+  }
+  return null;
 }
 
 export interface IndexEntry {

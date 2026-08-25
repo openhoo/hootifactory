@@ -65,6 +65,7 @@ describe("RubygemsAdapter", () => {
     expect(new RubygemsAdapter().routes()).toEqual([
       { method: "POST", pattern: "/api/v1/gems", handlerId: "push" },
       { method: "DELETE", pattern: "/api/v1/gems/yank", handlerId: "yank" },
+      { method: "PUT", pattern: "/api/v1/gems/unyank", handlerId: "unyank" },
       { method: "GET", pattern: "/versions", handlerId: "compactVersions" },
       { method: "GET", pattern: "/names", handlerId: "compactNames" },
       { method: "GET", pattern: "/info/:gem", handlerId: "compactInfo" },

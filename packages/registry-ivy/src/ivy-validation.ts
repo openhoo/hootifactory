@@ -2,8 +2,9 @@ import { z } from "@hootifactory/registry";
 
 /**
  * Repository path safety for an Ivy file path: no traversal, no absolute/empty/dir
- * paths, only the conservative `[A-Za-z0-9._-]` charset per segment (the same
- * shape Maven enforces — Ivy organisations/modules use the identical alphabet).
+ * paths, only the conservative `[A-Za-z0-9._+~-]` charset per segment (`+` admits
+ * sbt-dynver revisions such as `1.0.0+3-1234abcd`; `~` Debian-style orderings such
+ * as `1.0.0~rc1`).
  */
 export function isSafeIvyPath(path: string): boolean {
   if (path.length === 0 || path.length > 1024 || path.startsWith("/") || path.endsWith("/")) {
@@ -20,7 +21,9 @@ export function isSafeIvyPath(path: string): boolean {
           (char >= "0" && char <= "9") ||
           char === "." ||
           char === "_" ||
-          char === "-"
+          char === "-" ||
+          char === "+" ||
+          char === "~"
         )
       ) {
         return false;

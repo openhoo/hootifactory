@@ -109,7 +109,6 @@ describe("Ansible metadata", () => {
       namespace: "acme",
       name: "tools",
       versions: [stored("1.0.0"), stored("1.1.0"), stored("1.2.0")],
-      baseUrl: BASE,
       mountPath: MOUNT,
       limit: 2,
       offset: 0,
@@ -123,14 +122,14 @@ describe("Ansible metadata", () => {
       marks: [],
     });
     expect(list.links.first).toBe(
-      "https://reg.test/ansible/private/api/v3/collections/acme/tools/versions/?limit=2&offset=0",
+      "/ansible/private/api/v3/collections/acme/tools/versions/?limit=2&offset=0",
     );
     expect(list.links.next).toBe(
-      "https://reg.test/ansible/private/api/v3/collections/acme/tools/versions/?limit=2&offset=2",
+      "/ansible/private/api/v3/collections/acme/tools/versions/?limit=2&offset=2",
     );
     expect(list.links.previous).toBeNull();
     expect(list.links.last).toBe(
-      "https://reg.test/ansible/private/api/v3/collections/acme/tools/versions/?limit=2&offset=2",
+      "/ansible/private/api/v3/collections/acme/tools/versions/?limit=2&offset=2",
     );
   });
 
@@ -139,7 +138,6 @@ describe("Ansible metadata", () => {
       namespace: "acme",
       name: "tools",
       versions: [stored("1.0.0"), stored("1.1.0"), stored("1.2.0")],
-      baseUrl: BASE,
       mountPath: MOUNT,
       limit: 2,
       offset: 2,
@@ -147,7 +145,7 @@ describe("Ansible metadata", () => {
     expect(list.data.map((entry) => entry.version)).toEqual(["1.0.0"]);
     expect(list.links.next).toBeNull();
     expect(list.links.previous).toBe(
-      "https://reg.test/ansible/private/api/v3/collections/acme/tools/versions/?limit=2&offset=0",
+      "/ansible/private/api/v3/collections/acme/tools/versions/?limit=2&offset=0",
     );
   });
 

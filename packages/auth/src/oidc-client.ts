@@ -97,7 +97,12 @@ export async function resolveOidcCallbackClaims(
       const userInfo = await client.fetchUserInfo(oidcConfig, tokens.access_token, idClaims.sub);
       claims = { ...claimsRecord(userInfo), ...claims };
     } catch {
-      // UserInfo is useful for group/email claims, but an ID-token-only provider is valid.
+      // An ID-token-only provider never returns an access token, so reaching
+      // this handler means UserInfo was expected but could not be fetched.
+      // Proceeding would feed an authoritative-looking empty groups result
+      // into OIDC group sync, stripping managed memberships on a transient
+      // IdP failure; fail closed instead.
+      throw new Error("oidc: failed to fetch userinfo");
     }
   }
 

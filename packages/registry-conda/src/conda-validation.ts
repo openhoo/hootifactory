@@ -24,6 +24,21 @@ export function isValidCondaChannel(channel: string): boolean {
   return /^[a-z0-9._-]+$/.test(channel);
 }
 
+/**
+ * ASCII control bytes (NUL..US and DEL). They never occur in real conda
+ * filenames, build strings, or index fields, but URL-decoded input (`%00`)
+ * carries them verbatim into storage keys and database parameters where they
+ * are rejected only as opaque driver errors. Same rule as the generic
+ * adapter's path validator.
+ */
+function hasAsciiControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export const CondaSubdirSchema = z
   .string()
   .min(1)
@@ -53,6 +68,7 @@ export const CondaFilenameSchema = z
   .string()
   .min(1)
   .max(512)
+  .refine((value) => !hasAsciiControlChars(value), "invalid filename")
   .refine((value) => !value.includes("/") && !value.includes("\\"), "invalid filename")
   .refine((value) => PACKAGE_EXT_RE.test(value), "unsupported package extension");
 
@@ -114,6 +130,9 @@ export function parseCondaFilename(filename: string): CondaPackageCoordinates | 
   const name = rest.slice(0, versionDash);
   if (!build || !version || !name) return null;
   if (!isValidCondaPackageName(name) || !isValidCondaVersion(version)) return null;
+  // The build string is otherwise unconstrained (unlike name/version above);
+  // keep control bytes out of the storage keys derived from it.
+  if (hasAsciiControlChars(build)) return null;
   return { name, version, build };
 }
 
@@ -129,7 +148,11 @@ const MatchSpecSchema = z.string().min(1).max(512);
 export const CondaIndexJsonSchema = z.looseObject({
   name: CondaPackageNameSchema,
   version: CondaVersionSchema,
-  build: z.string().min(1).max(256),
+  build: z
+    .string()
+    .min(1)
+    .max(256)
+    .refine((value) => !hasAsciiControlChars(value), "invalid Conda build"),
   build_number: z.number().int().min(0).max(1_000_000).optional(),
   depends: z.array(MatchSpecSchema).max(4096).optional(),
   constrains: z.array(MatchSpecSchema).max(4096).optional(),

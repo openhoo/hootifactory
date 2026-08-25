@@ -4,7 +4,10 @@ import {
   useQuery,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useState } from "react";
+
+/** Server-enforced maximum page size; larger limits are rejected by the API. */
+const DEFAULT_MAX_LIMIT = 500;
 
 export interface UsePaginatedQueryOptions<TData, TItem> {
   /** Stable query-key prefix; the current limit is appended automatically. */
@@ -16,7 +19,7 @@ export interface UsePaginatedQueryOptions<TData, TItem> {
   /** Extract the total row count from a page. */
   selectTotal: (data: TData) => number;
   pageSize?: number;
-  /** Hard ceiling on the window size (e.g. a server-enforced max). */
+  /** Hard ceiling on the window size; defaults to the API's 500-row maximum. */
   maxLimit?: number;
   /**
    * When this value changes the window resets to the first page. Pass the org id
@@ -48,14 +51,16 @@ export function usePaginatedQuery<TData, TItem>(
   options: UsePaginatedQueryOptions<TData, TItem>,
 ): UsePaginatedQueryResult<TData, TItem> {
   const pageSize = options.pageSize ?? 50;
+  const [prevResetKey, setPrevResetKey] = useState(options.resetKey);
   const [limit, setLimit] = useState(pageSize);
 
-  // resetKey (org/repo switch) is the intentional reset trigger; it is not read
-  // inside the effect body, so exhaustive-deps would wrongly flag it.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: resetKey is the reset trigger
-  useEffect(() => {
+  // Reset during render (not in an effect) so the first render after a
+  // resetKey/pageSize change already queries with the reset window instead of
+  // briefly issuing a request sized for the previous context.
+  if (options.resetKey !== prevResetKey) {
+    setPrevResetKey(options.resetKey);
     setLimit(pageSize);
-  }, [options.resetKey, pageSize]);
+  }
 
   const query = useQuery({
     queryKey: [...options.queryKey, limit],
@@ -66,12 +71,11 @@ export function usePaginatedQuery<TData, TItem>(
 
   const items = query.data ? options.selectItems(query.data) : [];
   const total = query.data ? options.selectTotal(query.data) : (options.fallbackTotal ?? 0);
-  const atMax = options.maxLimit !== undefined && limit >= options.maxLimit;
+  const maxLimit = options.maxLimit ?? DEFAULT_MAX_LIMIT;
+  const atMax = limit >= maxLimit;
   const canLoadMore = items.length < total && !atMax;
   const loadMore = () =>
-    setLimit((current) =>
-      options.maxLimit !== undefined ? Math.min(current + pageSize, options.maxLimit) : current + pageSize,
-    );
+    setLimit((current) => Math.min(current + pageSize, maxLimit));
 
   return { query, items, total, canLoadMore, loadMore, limit };
 }

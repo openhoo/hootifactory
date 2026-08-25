@@ -116,27 +116,33 @@ export function sanitizeForJson(value: unknown, seen = new WeakSet<object>(), de
   if (depth >= MAX_JSON_DEPTH) return "[Truncated]";
 
   seen.add(value);
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeForJson(item, seen, depth + 1));
-  }
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeForJson(item, seen, depth + 1));
+    }
 
-  const objectValue = objectLike(value);
-  if (!objectValue) return value;
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(objectValue)) {
-    if (isSensitiveLogKey(key)) {
-      // Keep the key so the log line shows the field existed, but mask the
-      // entire value (strings, numbers, and nested structures alike).
-      out[key] = REDACTED;
-      continue;
+    const objectValue = objectLike(value);
+    if (!objectValue) return value;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(objectValue)) {
+      if (isSensitiveLogKey(key)) {
+        // Keep the key so the log line shows the field existed, but mask the
+        // entire value (strings, numbers, and nested structures alike).
+        out[key] = REDACTED;
+        continue;
+      }
+      try {
+        out[key] = sanitizeForJson(readProperty(objectValue, key), seen, depth + 1);
+      } catch (err) {
+        out[key] = `[Thrown: ${messageFor(err)}]`;
+      }
     }
-    try {
-      out[key] = sanitizeForJson(readProperty(objectValue, key), seen, depth + 1);
-    } catch (err) {
-      out[key] = `[Thrown: ${messageFor(err)}]`;
-    }
+    return out;
+  } finally {
+    // Only ancestors remain tracked while descending; once the subtree is
+    // done, repeated (non-circular) references must render normally again.
+    seen.delete(value);
   }
-  return out;
 }
 
 export function safeJsonStringify(value: unknown): string {

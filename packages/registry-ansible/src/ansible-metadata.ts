@@ -138,31 +138,15 @@ export function buildCollectionSummary(input: {
   };
 }
 
-/** A page-link URL for the versions list with `limit`/`offset` query params. */
-function versionsPageLink(
-  baseUrl: string,
-  mountPath: string,
-  namespace: string,
-  name: string,
-  limit: number,
-  offset: number,
-): string {
-  return `${collectionsBase(
-    baseUrl,
-    mountPath,
-  )}/${namespace}/${name}/versions/?limit=${limit}&offset=${offset}`;
-}
-
 export function buildVersionList(input: {
   namespace: string;
   name: string;
   versions: AnsibleStoredVersion[];
-  baseUrl: string;
   mountPath: string;
   limit: number;
   offset: number;
 }): AnsibleVersionList {
-  const { namespace, name, baseUrl, mountPath, limit, offset } = input;
+  const { namespace, name, mountPath, limit, offset } = input;
   // Newest first, the order ansible-galaxy expects when resolving versions.
   const sorted = [...input.versions].sort((a, b) => compareSemver(b.version, a.version));
   const count = sorted.length;
@@ -176,7 +160,11 @@ export function buildVersionList(input: {
     marks: [] as string[],
   }));
   const lastOffset = count === 0 ? 0 : Math.max(0, Math.floor((count - 1) / limit) * limit);
-  const link = (off: number) => versionsPageLink(baseUrl, mountPath, namespace, name, limit, off);
+  // Server-root-relative page links: ansible-galaxy rewrites these against the
+  // host-rooted request path, so they must not be absolute URLs (unlike the
+  // `download_url`, which is fetched directly).
+  const link = (off: number) =>
+    `${collectionHref(mountPath, namespace, name)}versions/?limit=${limit}&offset=${off}`;
   return {
     meta: { count },
     links: {

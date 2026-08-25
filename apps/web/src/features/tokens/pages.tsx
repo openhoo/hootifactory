@@ -47,10 +47,16 @@ export function TokensPage() {
   const [error, setError] = useState("");
   const [grantPermission, setGrantPermission] = useState<PermissionKey>("repository.read");
   const [repositoryPattern, setRepositoryPattern] = useState("");
+  // `system.admin` implies every permission, so treat it as a wildcard here
+  // (matching usePermissions in features/access/shared.ts); the API accepts
+  // grants from admins whose org summary lists only "system.admin".
+  const isAdmin = Boolean(selected?.permissions.includes("system.admin"));
   const grantOptions = useMemo(
     () =>
-      TOKEN_PERMISSION_OPTIONS.filter((permission) => selected?.permissions.includes(permission)),
-    [selected?.permissions],
+      isAdmin
+        ? TOKEN_PERMISSION_OPTIONS
+        : TOKEN_PERMISSION_OPTIONS.filter((permission) => selected?.permissions.includes(permission)),
+    [isAdmin, selected?.permissions],
   );
 
   // The org switcher swaps the active org without remounting this page, so clear
@@ -77,8 +83,10 @@ export function TokensPage() {
     enabled: !!selected,
   });
   const create = useMutation({
-    mutationFn: () =>
-      api.createToken(selected!.id, {
+    // Bind the request to the org it was submitted for so a late response can
+    // never repopulate this page with a secret from a previously selected org.
+    mutationFn: (orgId: string) =>
+      api.createToken(orgId, {
         name,
         grants: [
           {
@@ -89,13 +97,17 @@ export function TokensPage() {
           },
         ],
       }),
-    onSuccess: async (res) => {
+    onSuccess: async (res, orgId) => {
+      if (orgId !== selected?.id) return;
       setSecret(res.secret);
       setName("");
       setError("");
       await qc.invalidateQueries({ queryKey: ["tokens", selected?.id] });
     },
-    onError: (e) => setError(apiErrorMessage(e)),
+    onError: (e, orgId) => {
+      if (orgId !== selected?.id) return;
+      setError(apiErrorMessage(e));
+    },
   });
   const revoke = useMutation({
     mutationFn: (id: string) => api.revokeToken(selected!.id, id),
@@ -106,7 +118,7 @@ export function TokensPage() {
   const tokens = tokensP.items;
   const tokenTotal = tokensP.total;
   const canLoadMoreTokens = tokensP.canLoadMore;
-  const canSeeTokenOwners = Boolean(selected?.permissions.includes("token.read"));
+  const canSeeTokenOwners = isAdmin || Boolean(selected?.permissions.includes("token.read"));
   const needsRepositoryScope = grantNeedsRepository(grantPermission);
   const canCreateToken = Boolean(
     selected &&
@@ -131,7 +143,7 @@ export function TokensPage() {
               if (!selected) return;
               if (needsRepositoryScope && !repositoryPattern.trim()) return;
               setError("");
-              create.mutate();
+              create.mutate(selected.id);
             }}
           >
             <div className="w-56">
@@ -259,7 +271,22 @@ export function TokensPage() {
                 </TableCell>
               </TableRow>
             ))}
-            {!tokens.length && (
+            {tokensP.query.isError ? (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={canSeeTokenOwners ? 8 : 7} className="p-0">
+                  <EmptyState
+                    icon={<KeyRound className="size-5" />}
+                    title="Couldn't load tokens"
+                    description="Check your connection or permissions and try again."
+                    action={
+                      <Button variant="outline" size="sm" onClick={() => tokensP.query.refetch()}>
+                        Retry
+                      </Button>
+                    }
+                  />
+                </TableCell>
+              </TableRow>
+            ) : !tokens.length && (
               <TableRow className="hover:bg-transparent">
                 <TableCell colSpan={canSeeTokenOwners ? 8 : 7} className="p-0">
                   <EmptyState

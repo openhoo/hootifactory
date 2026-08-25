@@ -97,7 +97,10 @@ class ComposerAdapterState {
       code: "NAME_INVALID",
       message: "invalid composer vendor",
     });
-    const pkgName = parseRegistryInput(ComposerPackageSchema, pkg.toLowerCase(), {
+    // Publish under the same normalized identity the permission rule
+    // authorized, so `.json`/`~dev` URL suffixes cannot mint a phantom package.
+    const { pkg: strippedPkg } = stripMetadataSuffix(pkg);
+    const pkgName = parseRegistryInput(ComposerPackageSchema, strippedPkg.toLowerCase(), {
       code: "NAME_INVALID",
       message: "invalid composer package",
     });

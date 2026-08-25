@@ -70,6 +70,21 @@ export async function handleAlpinePublish(
   ) {
     return { status: 422, body: { error: "package has an invalid name, version, or arch" } };
   }
+  // Mirror the read-side `AlpineVersionMetaSchema` bounds here: every reader
+  // re-parses persisted metadata through `parseAlpineVersionMeta`, which drops
+  // the whole row when any bound is violated. Rejecting up front keeps a 201
+  // meaning "servable" instead of stranding an acknowledged but invisible
+  // version behind the immutable-artifact 409.
+  if (
+    (info.description !== null && info.description.length > 4096) ||
+    info.depends.length > 4096 ||
+    info.depends.some((depend) => depend.length < 1 || depend.length > 256) ||
+    info.provides.length > 4096 ||
+    info.provides.some((provide) => provide.length < 1 || provide.length > 256) ||
+    (info.size !== null && (!Number.isSafeInteger(info.size) || info.size < 0))
+  ) {
+    return { status: 422, body: { error: "package metadata exceeds supported limits" } };
+  }
   if (info.arch !== arch) {
     return {
       status: 400,

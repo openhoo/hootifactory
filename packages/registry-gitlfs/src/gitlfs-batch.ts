@@ -54,11 +54,10 @@ export function buildBatchResponse(input: BuildBatchResponseInput): LfsBatchResp
     const href = objectHref(input.objectsBaseUrl, object.oid);
     if (input.operation === "upload") {
       // Already-stored objects need no action; the client skips them.
-      if (present) return { oid: object.oid, size: object.size, authenticated: true };
+      if (present) return { oid: object.oid, size: object.size };
       return {
         oid: object.oid,
         size: object.size,
-        authenticated: true,
         actions: { upload: { href } },
       };
     }
@@ -72,7 +71,6 @@ export function buildBatchResponse(input: BuildBatchResponseInput): LfsBatchResp
     return {
       oid: object.oid,
       size: object.size,
-      authenticated: true,
       actions: { download: { href } },
     };
   });

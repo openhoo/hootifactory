@@ -155,7 +155,13 @@ class ArchAdapterState {
       return Response.json(buildAurResponse(type, await this.rpcSearch(url, ctx)));
     }
     if (type !== "info" && type !== "multiinfo") {
-      return Response.json({ version: 5, type, resultcount: 0, results: [] });
+      return Response.json({
+        version: 5,
+        type: "error",
+        resultcount: 0,
+        results: [],
+        error: "Incorrect request type specified.",
+      });
     }
     const names = aurRequestedNames(url);
     const metas: ArchVersionMeta[] = [];
@@ -170,17 +176,26 @@ class ArchAdapterState {
     return Response.json(buildAurResponse(type, metas));
   }
 
-  /** Latest live version's stored metadata for a package (newest first). */
+  /**
+   * Latest live version's stored metadata for a package. Selected by
+   * `archVercmp` over ALL live rows — the same canonical version the sync DB
+   * exposes via `collectEntries`, so `/rpc?type=info` agrees with what
+   * `pacman -Sy` would install even when versions were published out of order.
+   */
   private async latestMeta(
     ctx: RegistryRequestContext,
     pkg: RegistryPackageHandle,
   ): Promise<ArchVersionMeta | null> {
-    const rows = await ctx.data.versions.listLive(pkg, { orderByCreated: "desc" });
+    const rows = await ctx.data.versions.listLive(pkg, { orderByCreated: "asc" });
+    let best: ArchVersionMeta | null = null;
     for (const row of rows) {
       const meta = parseArchVersionMeta(row.metadata);
-      if (meta) return meta;
+      if (!meta) continue;
+      if (!best || archVercmp(meta.pkgver, best.pkgver) > 0) {
+        best = meta;
+      }
     }
-    return null;
+    return best;
   }
 
   /**

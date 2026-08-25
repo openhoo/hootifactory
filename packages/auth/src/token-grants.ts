@@ -33,7 +33,7 @@ export function resourceForGrant(
       type: "policy",
       orgId,
       repositoryId: repo?.id,
-      repositoryName: repo?.name,
+      repositoryName: repo?.name ?? grant.repository,
       policy: grant.policy,
       visibility: repo?.visibility,
     };
@@ -100,7 +100,15 @@ export async function validateAssignablePermissionGrants({
       : [undefined];
     const targets = matchingRepos.length > 0 ? matchingRepos : [undefined];
     for (const repo of targets) {
-      const resource = resourceForGrant(grant, orgId, repo);
+      // Granter authority must be checked in the same namespace runtime
+      // enforcement uses: stored grant patterns are matched verbatim
+      // against the requested scope string, so present exactly that name
+      // (falling back to the repo's own name for repo-less grants).
+      const resource = resourceForGrant(
+        grant,
+        orgId,
+        repo ? { ...repo, name: grant.repository ?? repo.name } : repo,
+      );
       if (!(await canGrantPermission(principal, grant.permission, resource))) {
         return {
           ok: false,

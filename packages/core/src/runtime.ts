@@ -165,12 +165,20 @@ export async function mapWithBoundedConcurrency<T, R>(
   assertPositiveInteger("concurrency", concurrency);
   const results = new Array<R>(items.length);
   let next = 0;
+  let failed = false;
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const index = next++;
-      results[index] = await worker(items[index] as T, index);
+      try {
+        results[index] = await worker(items[index] as T, index);
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
     }
   });
-  await Promise.all(workers);
+  const settled = await Promise.allSettled(workers);
+  const rejection = settled.find((s): s is PromiseRejectedResult => s.status === "rejected");
+  if (rejection) throw rejection.reason;
   return results;
 }

@@ -4,6 +4,7 @@ import {
   V1AddVirtualMemberRequestSchema,
   V1OkResponseSchema,
 } from "@hootifactory/contracts";
+import { redactUrlCredentials } from "@hootifactory/core";
 import {
   addUpstream,
   addVirtualMember,
@@ -71,7 +72,7 @@ export function registerApiV1RepositoryConfigRoutes(apiV1Router: Hono<AppEnv>) {
         resourceType: "repository",
         resourceId: access.repo.id,
         principal: c.get("principal"),
-        detail: { url: parsedBody.data.url, priority: parsedBody.data.priority ?? 0 },
+        detail: { url: redactUrlCredentials(parsedBody.data.url), priority: parsedBody.data.priority ?? 0 },
       });
       return dataResponse(c, { ok: true }, 201);
     },

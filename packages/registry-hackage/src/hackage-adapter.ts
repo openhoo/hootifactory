@@ -55,13 +55,19 @@ function parseName(name: string): string {
  * (regenerated from live versions) as `01-index.tar.gz` (secure), `01-index.tar`
  * (uncompressed) and `00-index.tar.gz` (legacy), per-package version lists,
  * per-version summaries, optional preferred-versions, and the sdist tarball /
- * `.cabal` downloads. Publish is `POST /packages/` (the multipart upload that
- * `cabal upload` sends) or `PUT /package/<name>-<version>`; either way the
- * accepted `.cabal` fields (name, version, build-depends, …) are parsed out of
- * the uploaded sdist and persisted.
+ * `.cabal` downloads. Publish is `POST /upload` (`cabal upload --publish`),
+ * `POST /packages/` (the multipart web-form transport), or
+ * `PUT /package/<name>-<version>`; either way the accepted `.cabal` fields
+ * (name, version, build-depends, …) are parsed out of the uploaded sdist and
+ * persisted.
  */
 class HackageAdapterState {
   private readonly indexCache = new Map<string, CachedIndex>();
+  /**
+   * Bumped on every index-cache invalidation so an in-flight rebuild that
+   * started before a publish cannot repopulate stale entries afterwards.
+   */
+  private readonly indexGenerations = new Map<string, number>();
 
   /**
    * The package index tarball, regenerated from live versions. Served gzipped at
@@ -77,11 +83,17 @@ class HackageAdapterState {
     const cached = this.indexCache.get(cacheKey);
     if (cached) return bytesResponseWithEtag(req, cached.body, cached.headers, cached.etag);
 
+    const generation = this.indexGeneration(cacheKey);
     const entries = await this.indexEntries(ctx);
     const body = format === "tar" ? buildIndexTar(entries) : buildIndexTarGz(entries);
     const headers = { "content-type": format === "tar" ? "application/x-tar" : "application/gzip" };
     const etag = bytesEtag(body);
-    this.rememberIndex(cacheKey, { body, etag, headers });
+    // Compare-and-set across the awaits above: if a publish invalidated this
+    // key while we were building, drop our (pre-publish) snapshot instead of
+    // caching it — the next request rebuilds from the fresh state.
+    if (this.indexGeneration(cacheKey) === generation) {
+      this.rememberIndex(cacheKey, { body, etag, headers });
+    }
     return bytesResponseWithEtag(req, body, headers, etag);
   }
 
@@ -89,9 +101,16 @@ class HackageAdapterState {
     return `${ctx.repo.id}:${format}`;
   }
 
+  private indexGeneration(key: string): number {
+    return this.indexGenerations.get(key) ?? 0;
+  }
+
   private clearIndexCache(ctx: RegistryRequestContext): void {
-    this.indexCache.delete(this.indexCacheKey(ctx, "gz"));
-    this.indexCache.delete(this.indexCacheKey(ctx, "tar"));
+    for (const format of ["gz", "tar"] as const) {
+      const key = this.indexCacheKey(ctx, format);
+      this.indexCache.delete(key);
+      this.indexGenerations.set(key, this.indexGeneration(key) + 1);
+    }
   }
 
   private rememberIndex(key: string, value: CachedIndex): void {
@@ -215,18 +234,20 @@ class HackageAdapterState {
       message: "invalid Hackage version",
     });
     const response = await handleHackagePublish(split, req, ctx);
-    if (response.status === 201) this.clearIndexCache(ctx);
+    if (response.ok) this.clearIndexCache(ctx);
     return response;
   }
 
   /**
    * `POST /packages/` — the transport `cabal upload` actually uses. The sdist is
-   * a multipart `package` field; the name-version is derived from the uploaded
-   * `.cabal` (the path carries no id), then validated like the PUT route.
+   * `POST /packages/` — Hackage's web-form upload transport (the `cabal` CLI
+   * itself uses `/upload`; see the route below). The sdist is a multipart
+   * `package` field; the name-version is derived from the uploaded `.cabal`.
    */
+
   async publishUpload(req: Request, ctx: RegistryRequestContext): Promise<Response> {
     const response = await handleHackagePublish(null, req, ctx);
-    if (response.status === 201) this.clearIndexCache(ctx);
+    if (response.ok) this.clearIndexCache(ctx);
     return response;
   }
 
@@ -319,10 +340,15 @@ const hackageDefinition = registryAdapter("hackage")
     route
       .get(LEGACY_INDEX_PATH, "indexLegacy")
       .calls((state, { req, ctx }) => state.index(req, ctx)),
-    // `cabal upload` POSTs the sdist as multipart to `/packages/`; the
-    // name-version is read from the uploaded `.cabal`, not from the path.
+    // Hackage's web-form upload transport (`POST /packages/`); the name-version
+    // is read from the uploaded `.cabal`, not from the path.
     route
       .post("/packages/", "publishUpload")
+      .calls((state, { req, ctx }) => state.publishUpload(req, ctx)),
+    // `cabal upload --publish` POSTs the sdist as multipart to `/upload`
+    // (Upload.hs: IsPublished -> "upload"); same handler as the web form.
+    route
+      .post("/upload", "publishUpload")
       .calls((state, { req, ctx }) => state.publishUpload(req, ctx)),
     // Per-package preferred-versions consulted by cabal's solver. Declared
     // before `/package/:id/:file` so it is not matched as a `:file` download.

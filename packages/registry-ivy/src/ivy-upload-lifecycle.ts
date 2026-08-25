@@ -30,15 +30,16 @@ export async function handleIvyUpload(
 ): Promise<Response> {
   const mediaType = contentTypeForPath(path);
   const coords = parseIvyCoordinates(path);
+
+  if (!req.body) {
+    return registryErrorResponseForModule(module, {
+      status: 400,
+      message: "empty request body",
+    });
+  }
   const descriptor = coords && isIvyDescriptor(coords) ? coords : null;
 
   if (!descriptor) {
-    if (!req.body) {
-      return registryErrorResponseForModule(module, {
-        status: 400,
-        message: "empty request body",
-      });
-    }
     const existing = await ctx.data.assets.findByScope({ role: IVY_FILE_KIND, scope: path });
     const previousDigest = existing?.digest ?? null;
     const stored = await ctx.data.content.storeBlobStreamWithRef({
@@ -116,17 +117,44 @@ export async function handleIvyUpload(
   }
 
   const pkg = await ctx.data.packages.findOrCreate({ name, namespace: descriptor.organisation });
-  await ctx.data.versions.upsert({
+  // Re-project under the row lock, merging into the existing metadata so
+  // artifactDigests appended by referenceArtifactDigest survive a descriptor
+  // re-publish instead of being wiped by a wholesale upsert.
+  const projected = await ctx.data.versions.patch<boolean>({
     package: pkg,
     version: descriptor.revision,
-    metadata: {
-      organisation: descriptor.organisation,
-      module: descriptor.module,
-      revision: descriptor.revision,
-      descriptorDigest: stored.digest,
+    patch: (row) => {
+      if (!row || row.deletedAt) return { result: false };
+      const metadata = asJsonRecord(row.metadata) ?? {};
+      return {
+        update: {
+          metadata: {
+            ...metadata,
+            organisation: descriptor.organisation,
+            module: descriptor.module,
+            revision: descriptor.revision,
+            descriptorDigest: stored.digest,
+          },
+          sizeBytes: bytes.byteLength,
+        },
+        result: true,
+      };
     },
-    sizeBytes: bytes.byteLength,
   });
+  // No live row yet (first publish, or the revision was soft-deleted): create it.
+  if (!projected) {
+    await ctx.data.versions.upsert({
+      package: pkg,
+      version: descriptor.revision,
+      metadata: {
+        organisation: descriptor.organisation,
+        module: descriptor.module,
+        revision: descriptor.revision,
+        descriptorDigest: stored.digest,
+      },
+      sizeBytes: bytes.byteLength,
+    });
+  }
 
   return new Response(null, { status: 201 });
 }

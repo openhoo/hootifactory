@@ -1,4 +1,4 @@
-import { CHEF_FIELD_LIMITS, isValidChefCookbookName, isValidChefVersion } from "./chef-validation";
+import { CHEF_FIELD_LIMITS, ChefVersionSchema, isValidChefCookbookName } from "./chef-validation";
 
 /** The host of an upstream Supermarket base URL, or null if it is not a valid URL. */
 export function chefUpstreamHost(upstreamBase: string): string | null {
@@ -75,13 +75,23 @@ export function parseChefUpstreamVersion(value: unknown): ChefUpstreamVersion | 
   if (!isRecord(value)) return null;
   const version = value.version;
   const file = value.file;
-  if (typeof version !== "string" || !isValidChefVersion(version)) return null;
+  if (typeof version !== "string" || !ChefVersionSchema.safeParse(version).success) return null;
   if (typeof file !== "string" || file.length === 0) return null;
   const dependencies = isRecord(value.dependencies)
     ? clampDependencies(value.dependencies)
     : undefined;
   // The version-detail object also carries the per-version published time.
-  const published = typeof value.published_at === "string" ? value.published_at : undefined;
+  // It must fit ChefVersionMetaSchema (`min(1).max(64)`): a stored value over
+  // these bounds fails parseChefVersionMeta on read and silently disappears
+  // from every surface, so out-of-bounds upstream values fall back to
+  // undefined and buildChefVersionMeta defaults to the local ingest time.
+  const publishedRaw = value.published_at;
+  const published =
+    typeof publishedRaw === "string" &&
+    publishedRaw.length >= 1 &&
+    publishedRaw.length <= 64
+      ? publishedRaw
+      : undefined;
   return {
     version,
     file,

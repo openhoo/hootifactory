@@ -604,8 +604,13 @@ async function filesUnder(path: string, pattern = "**/*.{json,ts,tsx}"): Promise
 
   const files: string[] = [];
   const glob = new Bun.Glob(pattern);
-  for await (const file of glob.scan({ cwd: path, absolute: true, onlyFiles: true })) {
-    if (!file.includes("/node_modules/") && !file.includes("/coverage/")) files.push(file);
+  try {
+    for await (const file of glob.scan({ cwd: path, absolute: true, onlyFiles: true })) {
+      if (!file.includes("/node_modules/") && !file.includes("/coverage/")) files.push(file);
+    }
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return [];
+    throw error;
   }
   return files.sort();
 }

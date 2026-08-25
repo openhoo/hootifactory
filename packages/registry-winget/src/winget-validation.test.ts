@@ -191,8 +191,8 @@ describe("winget documents", () => {
     const installer = manifest.Versions[0]?.Installers[0];
     expect(manifest.PackageIdentifier).toBe("Acme.Widget");
     expect(installer && "Scope" in installer).toBe(false);
-    expect(manifest.Versions[0]?.DefaultLocale.ShortDescription).toBe("");
-    expect("License" in (manifest.Versions[0]?.DefaultLocale ?? {})).toBe(false);
+    expect(manifest.Versions[0]?.DefaultLocale.ShortDescription).toBe("Not specified");
+    expect(manifest.Versions[0]?.DefaultLocale.License).toBe("Unknown");
   });
 
   test("search result groups versions newest-style", () => {

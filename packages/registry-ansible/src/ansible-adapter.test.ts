@@ -110,6 +110,7 @@ describe("Ansible adapter", () => {
     expect(new AnsibleAdapter().routes()).toEqual([
       { method: "GET", pattern: "/api/", handlerId: "root" },
       { method: "GET", pattern: "/api/v3/", handlerId: "v3Root" },
+      { method: "GET", pattern: "/api/v3/collections/", handlerId: "collectionsIndex" },
       { method: "POST", pattern: "/api/v3/artifacts/collections/", handlerId: "publish" },
       { method: "GET", pattern: "/api/v3/collections/download/:filename", handlerId: "download" },
       {
@@ -192,6 +193,29 @@ describe("Ansible adapter", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       published: { collections: { index: "/ansible/private/api/v3/collections/" } },
+    });
+  });
+
+  test("GET /api/v3/collections/ serves the paginated collection index", async () => {
+    const ctx = ansibleContext();
+    ctx.data.packages.list = async () => [pkgRow("acme.tools")];
+    ctx.data.versions.listLiveForPackages = async (pkgs) =>
+      new Map(pkgs.map((pkg) => [pkg.id, [versionRow(storedMeta)]]));
+    const res = await new AnsibleAdapter().handle(
+      match("/api/v3/collections/", "collectionsIndex", {}, "/api/v3/collections/"),
+      new Request("https://registry.test/api/v3/collections/"),
+      ctx,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      meta: { count: 1 },
+      links: {
+        first: "/ansible/private/api/v3/collections/?limit=100&offset=0",
+        previous: null,
+        next: null,
+        last: "/ansible/private/api/v3/collections/?limit=100&offset=0",
+      },
+      data: [{ namespace: "acme", name: "tools", highest_version: { version: "1.2.3" } }],
     });
   });
 

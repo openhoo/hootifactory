@@ -1,10 +1,13 @@
 import {
+  and,
   artifacts,
   db,
   eq,
   findings as findingsTable,
   type repositories,
   scans,
+  scanOutbox,
+  sql,
 } from "@hootifactory/db";
 import {
   addSpanEvent,
@@ -15,6 +18,7 @@ import {
 import {
   ARTIFACT_STATE,
   type NormalizedFinding,
+  SCAN_OUTBOX_STATUS,
   SCAN_STATUS,
   SCAN_TYPE,
 } from "@hootifactory/scan-core";
@@ -43,6 +47,20 @@ const SCAN_DEDUP_FIELDS = {
   scannerVersion: "1",
   dbVersion: "builtin",
 } as const;
+
+/**
+ * Statement-level claim fence shared by every durable scan write. A worker may
+ * commit results, verdicts, skips, or failure records only while its artifact's
+ * scan_outbox row is still 'processing'. If a missed heartbeat let the row be
+ * reclaimed and requeued, or a newer attempt already finalized it, this
+ * predicate matches nothing and a stale worker's write becomes a no-op instead
+ * of clobbering the attempt that now owns the artifact — the same optimistic
+ * concurrency the terminal outbox write gets from claimedAttemptFilter,
+ * extended to the pipeline's own writes.
+ */
+function claimStillHeld(artifactId: string) {
+  return sql`exists (select 1 from ${scanOutbox} where ${scanOutbox.artifactId} = ${artifactId} and ${scanOutbox.status} = ${SCAN_OUTBOX_STATUS.processing})`;
+}
 
 /** Upsert the per-artifact scan row and replace its findings with `results`. */
 export async function persistScanResult(
@@ -82,9 +100,21 @@ export async function persistScanResult(
               scanners: [...scannersRun],
             },
           })
+          // Refresh the full attempt metadata on conflict: pg keeps insert-only
+          // values otherwise, so a retry landing on an earlier failed/partial
+          // row would keep that attempt's stale startedAt and scanner
+          // provenance. setWhere fences the overwrite to an attempt whose
+          // outbox claim is still held.
           .onConflictDoUpdate({
             target: SCAN_CONFLICT_TARGET,
-            set: { status: SCAN_STATUS.succeeded, error: null, finishedAt: new Date() },
+            set: {
+              status: SCAN_STATUS.succeeded,
+              error: null,
+              startedAt: new Date(),
+              finishedAt: new Date(),
+              sbomNativeJson: { scanners: [...scannersRun] },
+            },
+            setWhere: claimStillHeld(art.id),
           })
           .returning({ id: scans.id });
 
@@ -148,7 +178,9 @@ export async function applyPolicyDecision(
         reasons: policyEvaluation.reasons,
       },
     })
-    .where(eq(artifacts.id, art.id));
+    // Claim fence: a stale attempt must not overwrite the verdict of whichever
+    // attempt owns the artifact now.
+    .where(and(eq(artifacts.id, art.id), claimStillHeld(art.id)));
   setActiveSpanAttributes({
     "scan.policy.mode": policyEvaluation.mode,
     "scan.policy.result": policyEvaluation.state,
@@ -177,7 +209,8 @@ export async function markSkippedClean(
       state: ARTIFACT_STATE.clean,
       policyDecision: { skipped: reason, findings: 0 },
     })
-    .where(eq(artifacts.id, art.id));
+    // Claim fence: see applyPolicyDecision — skips are verdicts too.
+    .where(and(eq(artifacts.id, art.id), claimStillHeld(art.id)));
   logger.info("scan artifact skipped", {
     artifactId: art.id,
     digest: art.digest,
@@ -195,34 +228,43 @@ export async function recordScanFailure(
   err: unknown,
   dbClient: ScanResultsDb = db,
 ): Promise<void> {
-  const [art] = await withSpan("scan.record_failure", { "artifact.id": artifactId }, () =>
-    dbClient.select().from(artifacts).where(eq(artifacts.id, artifactId)).limit(1),
+  // One atomic commit: the failed-scan upsert and the artifact failure decision
+  // land together or not at all, so a crash between them cannot strand a durable
+  // failed scan beside a stale artifact state. Both writes carry the claim
+  // fence: once the row left 'processing' (requeued by reclaim, or finalized by
+  // a newer attempt), this stale failure record must not clobber the current
+  // state.
+  await withSpan("scan.record_failure", { "artifact.id": artifactId }, () =>
+    dbClient.transaction(async (tx) => {
+      const [art] = await tx.select().from(artifacts).where(eq(artifacts.id, artifactId)).limit(1);
+      if (!art) return;
+      const message = (err instanceof Error ? err.message : String(err)).slice(0, 2000);
+      await tx
+        .insert(scans)
+        .values({
+          artifactId: art.id,
+          blobDigest: art.digest,
+          ...SCAN_DEDUP_FIELDS,
+          status: SCAN_STATUS.failed,
+          error: message,
+          finishedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: SCAN_CONFLICT_TARGET,
+          set: { status: SCAN_STATUS.failed, error: message, finishedAt: new Date() },
+          setWhere: claimStillHeld(art.id),
+        });
+      await tx
+        .update(artifacts)
+        .set({
+          policyDecision: {
+            scanStatus: SCAN_STATUS.failed,
+            error: message,
+            failedAt: new Date().toISOString(),
+          },
+        })
+        .where(and(eq(artifacts.id, art.id), claimStillHeld(art.id)));
+      logger.warn("scan failure recorded", { artifactId, digest: art.digest, error: message });
+    }),
   );
-  if (!art) return;
-  const message = (err instanceof Error ? err.message : String(err)).slice(0, 2000);
-  await dbClient
-    .insert(scans)
-    .values({
-      artifactId: art.id,
-      blobDigest: art.digest,
-      ...SCAN_DEDUP_FIELDS,
-      status: SCAN_STATUS.failed,
-      error: message,
-      finishedAt: new Date(),
-    })
-    .onConflictDoUpdate({
-      target: SCAN_CONFLICT_TARGET,
-      set: { status: SCAN_STATUS.failed, error: message, finishedAt: new Date() },
-    });
-  await dbClient
-    .update(artifacts)
-    .set({
-      policyDecision: {
-        scanStatus: SCAN_STATUS.failed,
-        error: message,
-        failedAt: new Date().toISOString(),
-      },
-    })
-    .where(eq(artifacts.id, art.id));
-  logger.warn("scan failure recorded", { artifactId, digest: art.digest, error: message });
 }

@@ -199,6 +199,9 @@ export const V1RegistryAssetSchema = z
     metadata: V1JsonObjectSchema,
     createdAt: V1WireTimestampSchema.describe("Asset creation timestamp."),
     updatedAt: V1WireTimestampSchema.describe("Last asset update timestamp."),
+    deletedAt: V1WireTimestampSchema.nullable().optional().describe(
+      "Soft-deletion timestamp, if the asset row is soft-deleted.",
+    ),
   })
   .describe("Registry asset catalog row.");
 

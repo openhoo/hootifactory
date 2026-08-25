@@ -67,13 +67,14 @@ export function GroupsSection() {
   }, [groupsQ.data?.groups, activeGroupId]);
 
   useEffect(() => {
+    if (!activeGroupId) return;
     setDraftGrants(
       (groupPermissionsQ.data?.grants ?? []).map((grant) => ({
         ...grant,
         draftId: crypto.randomUUID(),
       })),
     );
-  }, [groupPermissionsQ.data?.grants]);
+  }, [activeGroupId, groupPermissionsQ.data?.grants]);
 
   useEffect(() => {
     if (assignablePermissions.includes(newGrant.permission)) return;
@@ -312,11 +313,7 @@ export function GroupsSection() {
                     <select
                       className="h-9 w-full rounded-md border bg-background px-2 text-sm"
                       value={newGrant.permission}
-                      disabled={
-                        !canManageGroupPermissions ||
-                        assignablePermissions.length === 0 ||
-                        !groupPermissionsQ.isSuccess
-                      }
+                      disabled={!canManageGroupPermissions || assignablePermissions.length === 0}
                       onChange={(event) => {
                         const permission = event.target.value as TokenGrant["permission"];
                         setNewGrant({
@@ -340,8 +337,7 @@ export function GroupsSection() {
                     <Input
                       disabled={
                         !canManageGroupPermissions ||
-                        !grantNeedsRepository(newGrant.permission) ||
-                        !groupPermissionsQ.isSuccess
+                        !grantNeedsRepository(newGrant.permission)
                       }
                       value={newGrant.repository ?? ""}
                       onChange={(event) =>
@@ -352,11 +348,7 @@ export function GroupsSection() {
                   <Button
                     type="button"
                     className="h-9"
-                    disabled={
-                      !canManageGroupPermissions ||
-                      assignablePermissions.length === 0 ||
-                      !groupPermissionsQ.isSuccess
-                    }
+                    disabled={!canManageGroupPermissions || assignablePermissions.length === 0}
                     onClick={addDraftGrant}
                   >
                     <Plus />
@@ -409,11 +401,7 @@ export function GroupsSection() {
                     <Button
                       type="button"
                       onClick={() => savePermissions.mutate()}
-                      disabled={
-                        !canManageGroupPermissions ||
-                        savePermissions.isPending ||
-                        !groupPermissionsQ.isSuccess
-                      }
+                      disabled={!canManageGroupPermissions || savePermissions.isPending}
                     >
                       <Save />
                       Save permissions
