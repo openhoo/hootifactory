@@ -1,0 +1,14 @@
+[package]
+name = "scan-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+
+[lints]
+workspace = true

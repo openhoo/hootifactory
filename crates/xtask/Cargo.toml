@@ -1,0 +1,19 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]
+regex.workspace = true
+# Dev-tooling only: TOML parsing for the workspace boundaries checker. Kept
+# local to xtask (not in [workspace.dependencies]) — no other member needs it.
+toml = "0.9"
