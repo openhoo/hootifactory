@@ -10,7 +10,9 @@ import { isValidGemName, isValidGemPlatform, isValidGemVersion } from "./rubygem
 export const GEM_KIND = "rubygems_gem";
 
 export function gemVersionKey(version: string, platform?: string): string {
-  return platform ? `${version}-${platform}` : version;
+  // Push stores default-platform ("ruby") gems under the plain version key;
+  // sharing that rule here keeps yank/unyank lookups from drifting.
+  return platform && platform !== "ruby" ? `${version}-${platform}` : version;
 }
 
 export function gemFilename(name: string, version: string, platform?: string): string {

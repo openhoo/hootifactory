@@ -90,12 +90,7 @@ export async function startUpload(
           mediaType: "application/octet-stream",
         },
       },
-    }).catch((err) => {
-      if (err instanceof InvalidDigestError) {
-        throw Errors.digestInvalid({ expected: digest, error: err.message });
-      }
-      throw err;
-    });
+    }).catch(mapDigestError(digest));
     return buildOciBlobCreatedResponse({ ctx, image, digest });
   }
 
@@ -232,7 +227,7 @@ export async function putUpload(
           validateContentRange(req, openSession.offsetBytes, headerChunkLength);
         }
         const state = uploadMultipartState(openSession.multipart);
-        const existing = state.chunks.reduce((sum, part) => sum + part.size, 0);
+        const existing = stagedChunkBytes(state.chunks);
         assertUploadOffset(existing, openSession.offsetBytes);
         return { chunks: state.chunks };
       },
@@ -245,12 +240,7 @@ export async function putUpload(
           data: uploadChunkStream(ctx, pending.chunks, body),
           expectedDigest: digest,
         })
-        .catch((err) => {
-          if (err instanceof InvalidDigestError) {
-            throw Errors.digestInvalid({ expected: digest, error: err.message });
-          }
-          throw err;
-        });
+        .catch(mapDigestError(digest));
 
       const committed = await contentStore(ctx).withLockedUploadSession({
         scope: image,
@@ -264,7 +254,7 @@ export async function putUpload(
             mutations,
           });
           const state = uploadMultipartState(openSession.multipart);
-          const existing = state.chunks.reduce((sum, part) => sum + part.size, 0);
+          const existing = stagedChunkBytes(state.chunks);
           assertUploadOffset(existing, openSession.offsetBytes);
           const chunkLength = uploaded!.size - existing;
           if (chunkLength < 0) {
@@ -296,20 +286,11 @@ export async function putUpload(
         },
       });
       uploaded = null;
-      await ctx.data.assets.upsert({
+      await upsertOciLayerAsset(ctx, {
         digest,
-        role: "oci_layer",
-        scope: image,
+        image,
         blobRefId: committed.blobRefId,
-        path: `${image}/blobs/${digest}`,
-        mediaType: "application/octet-stream",
         sizeBytes: committed.size,
-        scanInput: {
-          digest,
-          name: image,
-          version: digest,
-          mediaType: "application/octet-stream",
-        },
       });
       await ctx.data.content.staging.deleteKey(committed.storageKey).catch(() => {});
       await deleteUploadChunks(ctx, committed.chunks);
@@ -346,6 +327,35 @@ export async function cancelUpload(
   return new Response(null, { status: 204 });
 }
 
+/** Register an uploaded or mounted OCI layer blob as a scannable repository asset. */
+async function upsertOciLayerAsset(
+  ctx: RegistryRequestContext,
+  input: {
+    digest: string;
+    image: string;
+    blobRefId: string;
+    sizeBytes: number;
+    metadata?: Record<string, string>;
+  },
+): Promise<void> {
+  await ctx.data.assets.upsert({
+    digest: input.digest,
+    role: "oci_layer",
+    scope: input.image,
+    blobRefId: input.blobRefId,
+    path: `${input.image}/blobs/${input.digest}`,
+    mediaType: "application/octet-stream",
+    sizeBytes: input.sizeBytes,
+    ...(input.metadata ? { metadata: input.metadata } : {}),
+    scanInput: {
+      digest: input.digest,
+      name: input.image,
+      version: input.digest,
+      mediaType: "application/octet-stream",
+    },
+  });
+}
+
 async function tryCrossRepositoryMount(input: {
   image: string;
   mount: string;
@@ -370,21 +380,12 @@ async function tryCrossRepositoryMount(input: {
         kind: "oci_layer",
         scope: input.image,
       });
-      await input.ctx.data.assets.upsert({
+      await upsertOciLayerAsset(input.ctx, {
         digest: input.mount,
-        role: "oci_layer",
-        scope: input.image,
+        image: input.image,
         blobRefId: ref.blobRefId,
-        path: `${input.image}/blobs/${input.mount}`,
-        mediaType: "application/octet-stream",
         sizeBytes: ref.size,
         metadata: { mountedFrom: source.full },
-        scanInput: {
-          digest: input.mount,
-          name: input.image,
-          version: input.mount,
-          mediaType: "application/octet-stream",
-        },
       });
       return buildOciBlobCreatedResponse({
         ctx: input.ctx,
@@ -495,7 +496,7 @@ function planUploadChunk(
   stagedKey?: string,
 ): { startOffset: number; offset: number; key?: string; multipart: string } {
   const state = uploadMultipartState(session.multipart);
-  const existing = state.chunks.reduce((sum, part) => sum + part.size, 0);
+  const existing = stagedChunkBytes(state.chunks);
   assertUploadOffset(existing, session.offsetBytes);
   const nextOffset = existing + chunkLength;
   let key: string | undefined;
@@ -508,6 +509,24 @@ function planUploadChunk(
     offset: nextOffset,
     multipart: JSON.stringify(state),
     key,
+  };
+}
+
+/** Staged multipart chunk bytes: the sum every upload-offset assertion checks. */
+function stagedChunkBytes(chunks: UploadChunk[]): number {
+  return chunks.reduce((sum, part) => sum + part.size, 0);
+}
+
+/**
+ * Translate InvalidDigestError from blob ingestion into the registry's
+ * DIGEST_INVALID error, rethrowing any other failure unchanged.
+ */
+function mapDigestError(expected: string): (err: unknown) => never {
+  return (err) => {
+    if (err instanceof InvalidDigestError) {
+      throw Errors.digestInvalid({ expected, error: err.message });
+    }
+    throw err;
   };
 }
 

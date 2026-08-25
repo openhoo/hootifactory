@@ -60,9 +60,7 @@ function pushTarEntry(out: number[], name: string, data: Uint8Array): void {
   if (nameBytes.length > TAR_NAME_LENGTH) {
     const split = splitUstarPath(nameBytes);
     if (!split) {
-      throw new Error(
-        `tar member path exceeds USTAR limits (${nameBytes.length} bytes): ${name}`,
-      );
+      throw new Error(`tar member path exceeds USTAR limits (${nameBytes.length} bytes): ${name}`);
     }
     header.set(split.prefix, TAR_PREFIX_OFFSET);
     nameBytes = split.name;

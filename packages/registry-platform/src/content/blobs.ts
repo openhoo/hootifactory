@@ -45,8 +45,6 @@ interface BlobPutResult extends BlobPut {
   deduped: boolean;
 }
 
-type BlobLifecycleContext = unknown;
-
 export interface BlobGcSweepResult {
   candidates: number;
   reclaimed: number;
@@ -61,27 +59,6 @@ export async function lockDigestsTx(tx: Tx, digests: string[]): Promise<void> {
   const locks = [...new Set(digests)].sort();
   for (const digest of locks) {
     await lockDigestTx(tx, digest);
-  }
-}
-
-async function deleteUnrecordedCasBlob(
-  _ctx: BlobLifecycleContext,
-  put: { digest: string; deduped: boolean } | null,
-): Promise<void> {
-  if (!put || put.deduped) return;
-  try {
-    await db.transaction(async (tx) => {
-      await lockDigestTx(tx, put.digest);
-      const [row] = await tx
-        .select({ digest: blobs.digest })
-        .from(blobs)
-        .where(eq(blobs.digest, put.digest))
-        .limit(1);
-      if (row) return;
-      await blobStore.delete(put.digest).catch(() => {});
-    });
-  } catch {
-    // Best-effort rollback cleanup; DB correctness must not depend on S3 cleanup.
   }
 }
 
@@ -107,8 +84,10 @@ async function reclaimUnreferencedCasBlob(digest: string, graceMs: number): Prom
   });
 }
 
+// Best-effort CAS reclaim for a pending_delete blob. Background sweeps without a
+// request context pass undefined.
 export async function deleteUnreferencedCasBlob(
-  _ctx: BlobLifecycleContext,
+  _ctx: Partial<RegistryRequestContext> | undefined,
   digest: string,
 ): Promise<void> {
   try {
@@ -150,10 +129,24 @@ export async function sweepUnreferencedCasBlobs(opts: {
 }
 
 export async function discardUncommittedBlobPut(
-  ctx: BlobLifecycleContext,
+  _ctx: RegistryRequestContext,
   put: { digest: string; deduped: boolean } | null,
 ): Promise<void> {
-  await deleteUnrecordedCasBlob(ctx, put);
+  if (!put || put.deduped) return;
+  try {
+    await db.transaction(async (tx) => {
+      await lockDigestTx(tx, put.digest);
+      const [row] = await tx
+        .select({ digest: blobs.digest })
+        .from(blobs)
+        .where(eq(blobs.digest, put.digest))
+        .limit(1);
+      if (row) return;
+      await blobStore.delete(put.digest).catch(() => {});
+    });
+  } catch {
+    // Best-effort rollback cleanup; DB correctness must not depend on S3 cleanup.
+  }
 }
 
 export async function ensureActiveBlobTx(
@@ -277,6 +270,19 @@ export async function commitUploadedBlobRefTx(
   return commitBlobPutTx(tx, ctx, put, opts);
 }
 
+async function commitPutWithCleanup(
+  ctx: RegistryRequestContext,
+  put: BlobPutResult,
+  opts: { mediaType?: string; kind: BlobRefKind; scope: string },
+): Promise<StoredBlob> {
+  try {
+    return await db.transaction((tx) => commitUploadedBlobRefTx(tx, ctx, put, opts));
+  } catch (err) {
+    await discardUncommittedBlobPut(ctx, put);
+    throw err;
+  }
+}
+
 export async function storeBlobWithRef(
   ctx: RegistryRequestContext,
   opts: { data: Uint8Array; mediaType?: string; kind: BlobRefKind; scope: string },
@@ -296,17 +302,7 @@ export async function storeBlobWithRef(
   // lock before reclaiming, so a deduped object reclaimed between the put and the
   // tx is detected here instead of committing a dangling blob row.
   const put = await blobStore.put(opts.data, digest);
-  try {
-    return await db.transaction(async (tx) => {
-      await lockDigestTx(tx, put.digest);
-      const stat = await blobStore.stat(put.digest);
-      if (!stat) throw Errors.blobUnknown({ digest: put.digest });
-      return commitBlobPutTx(tx, ctx, put, opts);
-    });
-  } catch (err) {
-    await discardUncommittedBlobPut(ctx, put);
-    throw err;
-  }
+  return commitPutWithCleanup(ctx, put, opts);
 }
 
 export async function storeBlobStreamWithRef(
@@ -320,17 +316,7 @@ export async function storeBlobStreamWithRef(
   },
 ): Promise<StoredBlob> {
   const put = await uploadBlobStream(opts.data, opts.expectedDigest);
-  try {
-    return await db.transaction(async (tx) => {
-      await lockDigestTx(tx, put.digest);
-      const stat = await blobStore.stat(put.digest);
-      if (!stat) throw Errors.blobUnknown({ digest: put.digest });
-      return commitBlobPutTx(tx, ctx, put, opts);
-    });
-  } catch (err) {
-    await discardUncommittedBlobPut(ctx, put);
-    throw err;
-  }
+  return commitPutWithCleanup(ctx, put, opts);
 }
 
 export async function ensureBlobRef(
@@ -380,7 +366,7 @@ export async function ensureBlobRef(
 
 export async function blobRefExists(
   ctx: RegistryRequestContext,
-  ref: { digest: string; kind: BlobRefKind; scope: string },
+  ref: { digest: string; kind?: BlobRefKind; scope: string },
 ): Promise<boolean> {
   const [row] = await db
     .select({ id: blobRefs.id })
@@ -389,7 +375,7 @@ export async function blobRefExists(
       and(
         eq(blobRefs.repositoryId, ctx.repo.id),
         eq(blobRefs.digest, ref.digest),
-        eq(blobRefs.kind, ref.kind),
+        ...(ref.kind === undefined ? [] : [eq(blobRefs.kind, ref.kind)]),
         eq(blobRefs.scope, ref.scope),
       ),
     )

@@ -89,9 +89,7 @@ export function buildSmtpTransportOptions(config: SmtpTransportConfig) {
     );
   }
   const auth =
-    config.user && config.password
-      ? { user: config.user, pass: config.password }
-      : undefined;
+    config.user && config.password ? { user: config.user, pass: config.password } : undefined;
   return {
     host: config.host,
     port: config.port,

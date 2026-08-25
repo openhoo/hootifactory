@@ -21,7 +21,7 @@ import type {
 } from "@hootifactory/registry";
 import { Errors, SHA256_PREFIX } from "@hootifactory/registry";
 import { adjustArtifactsUsedTx, type Tx } from "../governance/quota";
-import { lockDigestsTx, lockDigestTx } from "./blobs";
+import { blobRefExists, lockDigestsTx, lockDigestTx } from "./blobs";
 
 export type ContentManifestRow = typeof contentManifests.$inferSelect;
 
@@ -233,18 +233,7 @@ export async function contentBlobRefExists(
   ctx: RegistryRequestContext,
   opts: { scope: string; digest: string },
 ): Promise<boolean> {
-  const [ref] = await db
-    .select({ id: blobRefs.id })
-    .from(blobRefs)
-    .where(
-      and(
-        eq(blobRefs.repositoryId, ctx.repo.id),
-        eq(blobRefs.scope, opts.scope),
-        eq(blobRefs.digest, opts.digest),
-      ),
-    )
-    .limit(1);
-  return Boolean(ref);
+  return blobRefExists(ctx, opts);
 }
 
 /**

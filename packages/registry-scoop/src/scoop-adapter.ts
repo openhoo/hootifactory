@@ -78,7 +78,8 @@ class ScoopAdapterState {
     const body = JSON.stringify(index) ?? "null";
     const headers = { "content-type": "application/json; charset=utf-8" };
     const etag = textEtag(body);
-    if ((this.indexGenerations.get(ctx.repo.id) ?? 0) !== generation) return textResponseWithEtag(req, body, headers, etag);
+    if ((this.indexGenerations.get(ctx.repo.id) ?? 0) !== generation)
+      return textResponseWithEtag(req, body, headers, etag);
     this.rememberIndex(ctx.repo.id, { body, etag, headers });
     return textResponseWithEtag(req, body, headers, etag);
   }

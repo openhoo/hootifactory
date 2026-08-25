@@ -3,16 +3,22 @@ import {
   Errors,
   ifNoneMatch,
   jsonResponseWithEtag,
+  memberSearchRequest,
+  mergeSearchBodies,
   parseRegistryInput,
   type RegistryPackageHandle,
   type RegistryPackageVersionFingerprintRow,
-  type RegistryPackageVersionRow,
   type RegistryRequestContext,
   type RegistryRouteParamSpec,
   type RegistryVirtualSearchInput,
   registryAdapter,
   repoResponseCache,
+  requireLiveRegistryVersion,
+  requireRegistryPackage,
+  type StoredVersionRow,
+  searchWindow,
   serveVersionBlob,
+  storedVersionRows,
   textEtag,
 } from "@hootifactory/registry";
 import { handleNugetPublish } from "./nuget-publish-lifecycle";
@@ -33,12 +39,11 @@ import {
   parseNugetVersionMeta,
 } from "./nuget-validation";
 
-type StoredNugetVersionRow = Omit<RegistryPackageVersionRow, "metadata"> & {
-  metadata: NugetVersionMeta;
-};
+type StoredNugetVersionRow = StoredVersionRow<NugetVersionMeta>;
 
 const NUGET_SEARCH_PACKAGE_BATCH_SIZE = 250;
 const NUGET_REGISTRATION_CACHE_LIMIT = 256;
+const NUGET_MEMBER_SEARCH_SIZE = 100;
 
 interface NugetRegistrationCacheBody {
   fingerprint: string;
@@ -132,10 +137,6 @@ class NugetAdapterState {
     });
   }
 
-  async findPkg(ctx: RegistryRequestContext, id: string) {
-    return ctx.data.packages.findByName(id.toLowerCase());
-  }
-
   async listVersions(
     ctx: RegistryRequestContext,
     pkg: RegistryPackageHandle,
@@ -143,19 +144,14 @@ class NugetAdapterState {
   ): Promise<StoredNugetVersionRow[]> {
     // Live versions only; sorted by SemVer so flat-container + registration bounds are correct.
     const rows = await ctx.data.versions.listLive(pkg);
-    return rows
-      .flatMap((row) => {
-        const metadata = parseNugetVersionMeta(row.metadata);
-        if (!metadata) return [];
-        if (!opts.includeUnlisted && metadata.listed === false) return [];
-        return [{ ...row, metadata }];
-      })
-      .sort((a, b) => compareNugetVersions(a.version, b.version));
+    return storedVersionRows(rows, parseNugetVersionMeta, {
+      compare: compareNugetVersions,
+      includeUnlisted: opts.includeUnlisted,
+    });
   }
 
   async versions(id: string, req: Request, ctx: RegistryRequestContext): Promise<Response> {
-    const pkg = await this.findPkg(ctx, id);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, id.toLowerCase());
     const versions = (await ctx.data.versions.listLiveNames(pkg))
       .map((row) => row.version)
       .sort(compareNugetVersions);
@@ -169,8 +165,7 @@ class NugetAdapterState {
     base: string,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const pkg = await this.findPkg(ctx, id);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, id.toLowerCase());
     const cacheKey = this.registrationCacheKey(pkg, base);
     const fingerprint = registrationFingerprint(await ctx.data.versions.listLiveFingerprints(pkg));
     let cached = await this.registrationCache.get(ctx, cacheKey, () =>
@@ -195,10 +190,8 @@ class NugetAdapterState {
     const version = parseNugetVersionInput(rawVersion);
     const norm = normalizeNugetVersion(version);
     if (!norm) throw Errors.notFound();
-    const pkg = await this.findPkg(ctx, id);
-    if (!pkg) throw Errors.notFound();
-    const row = await ctx.data.versions.findLive(pkg, norm);
-    if (!row) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, id.toLowerCase());
+    const row = await requireLiveRegistryVersion(ctx, pkg, norm);
     const metadata = parseNugetVersionMeta(row.metadata);
     if (!metadata) throw Errors.notFound();
     return jsonResponseWithEtag(
@@ -230,13 +223,9 @@ class NugetAdapterState {
       const versionsByPackageId = await ctx.data.versions.listLiveForPackages(rows);
       for (const pkg of rows) {
         const versions = filterNugetSearchVersions(
-          (versionsByPackageId.get(pkg.id) ?? [])
-            .flatMap((version) => {
-              const metadata = parseNugetVersionMeta(version.metadata);
-              if (metadata?.listed === false) return [];
-              return metadata ? [{ version: version.version, metadata }] : [];
-            })
-            .sort((a, b) => compareNugetVersions(a.version, b.version)),
+          storedVersionRows(versionsByPackageId.get(pkg.id) ?? [], parseNugetVersionMeta, {
+            compare: compareNugetVersions,
+          }),
           query,
         );
         if (versions.length === 0) continue;
@@ -256,8 +245,7 @@ class NugetAdapterState {
     _req: Request,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const pkg = await this.findPkg(ctx, id);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, id.toLowerCase());
     const norm = normalizeNugetVersion(version);
     if (!norm) throw Errors.notFound();
     // The filename segment must match the canonical {id}.{version}.nupkg this server builds.
@@ -295,12 +283,10 @@ class NugetAdapterState {
     listed: boolean,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const pkg = await this.findPkg(ctx, id);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, id.toLowerCase());
     const norm = normalizeNugetVersion(version);
     if (!norm) throw Errors.notFound();
-    const row = await ctx.data.versions.findLive(pkg, norm);
-    if (!row) throw Errors.notFound();
+    const row = await requireLiveRegistryVersion(ctx, pkg, norm);
     const metadata = parseNugetVersionMeta(row.metadata);
     if (!metadata) throw Errors.notFound();
     await ctx.data.versions.updateMetadata(row, { ...metadata, listed });
@@ -363,18 +349,16 @@ interface NugetSearchBody {
 }
 
 export function nugetSearchWindow(req: Request): { skip: number; take: number } {
-  const url = new URL(req.url);
-  return {
-    skip: boundedSearchInteger(url.searchParams.get("skip"), { fallback: 0, min: 0, max: 10_000 }),
-    take: boundedSearchInteger(url.searchParams.get("take"), { fallback: 20, min: 0, max: 100 }),
-  };
+  const [skip, take] = searchWindow(
+    req,
+    { name: "skip", fallback: 0, min: 0, max: 10_000 },
+    { name: "take", fallback: 20, min: 0, max: 100 },
+  );
+  return { skip, take };
 }
 
 export function allNugetSearchResultsRequest(req: Request): Request {
-  const url = new URL(req.url);
-  url.searchParams.set("skip", "0");
-  url.searchParams.set("take", "100");
-  return new Request(url.toString(), { method: req.method, headers: req.headers });
+  return memberSearchRequest(req, "skip", "take", NUGET_MEMBER_SEARCH_SIZE);
 }
 
 export function parseNugetSearchBody(
@@ -400,39 +384,15 @@ export function mergeNugetSearchBodies(
   bodies: Iterable<NugetSearchBody | null>,
   window: { skip: number; take: number },
 ): { data: NonNullable<NugetSearchBody["data"]>; totalHits: number } {
-  const seen = new Set<string>();
-  const data: NonNullable<NugetSearchBody["data"]> = [];
-  for (const body of bodies) {
-    for (const item of body?.data ?? []) {
-      const id = item.id;
-      if (typeof id !== "string") continue;
-      const key = id.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      data.push(item);
-    }
-  }
-  return {
-    totalHits: data.length,
-    data: data.slice(window.skip, window.skip + window.take),
-  };
-}
-
-function boundedSearchInteger(
-  value: string | null,
-  opts: { fallback: number; min: number; max: number },
-): number {
-  if (value === null) return opts.fallback;
-  const parsed = Number(value ?? opts.fallback);
-  if (
-    !Number.isFinite(parsed) ||
-    !Number.isInteger(parsed) ||
-    parsed < opts.min ||
-    parsed > opts.max
-  ) {
-    throw Errors.paginationNumberInvalid();
-  }
-  return parsed;
+  const merged = mergeSearchBodies(
+    bodies,
+    { offset: window.skip, limit: window.take },
+    {
+      itemsOf: (body) => body?.data,
+      keyOf: (item) => (typeof item.id === "string" ? item.id.toLowerCase() : null),
+    },
+  );
+  return { totalHits: merged.total, data: merged.items };
 }
 
 function nugetDependencyGraph(metadata: Record<string, unknown>): Record<string, string> {

@@ -139,16 +139,18 @@ const TAR_PREFIX_OFFSET = 345;
 const TAR_PREFIX_LENGTH = 155;
 const tarTextDecoder = new TextDecoder();
 
-export function sha1hexText(data: string): string {
+function sha1hex(data: string | Uint8Array): string {
   const h = new Bun.CryptoHasher("sha1");
   h.update(data);
   return h.digest("hex");
 }
 
+export function sha1hexText(data: string): string {
+  return sha1hex(data);
+}
+
 export function sha1hexBytes(data: Uint8Array): string {
-  const h = new Bun.CryptoHasher("sha1");
-  h.update(data);
-  return h.digest("hex");
+  return sha1hex(data);
 }
 
 export function ifNoneMatch(req: Request, etag: string): boolean {
@@ -158,6 +160,16 @@ export function ifNoneMatch(req: Request, etag: string): boolean {
     .split(",")
     .map((v) => v.trim())
     .some((v) => v === "*" || v === etag || v === `W/${etag}`);
+}
+
+function responseWithEtag(
+  req: Request,
+  body: string | Uint8Array,
+  headers: Record<string, string>,
+  etag: string,
+): Response {
+  if (ifNoneMatch(req, etag)) return new Response(null, { status: 304, headers: { etag } });
+  return new Response(body, { headers: { ...headers, etag } });
 }
 
 export function textEtag(body: string): string {
@@ -176,8 +188,7 @@ export function textResponseWithEtag(
   headers: Record<string, string>,
   etag = textEtag(body),
 ): Response {
-  if (ifNoneMatch(req, etag)) return new Response(null, { status: 304, headers: { etag } });
-  return new Response(body, { headers: { ...headers, etag } });
+  return responseWithEtag(req, body, headers, etag);
 }
 
 export function jsonResponseWithEtag(
@@ -194,8 +205,7 @@ export function bytesResponseWithEtag(
   headers: Record<string, string>,
   etag = bytesEtag(body),
 ): Response {
-  if (ifNoneMatch(req, etag)) return new Response(null, { status: 304, headers: { etag } });
-  return new Response(body, { headers: { ...headers, etag } });
+  return responseWithEtag(req, body, headers, etag);
 }
 
 function decodeTarCString(bytes: Uint8Array): string {
@@ -327,13 +337,13 @@ export function gunzipTar(archive: Uint8Array, opts: GunzipTarOptions): Uint8Arr
   }
 }
 
-export function readGzipTarEntry(
+function readFromGunzippedTar<T>(
   archive: Uint8Array,
-  matcher: TarMemberMatcher,
   opts: GunzipTarOptions,
-): Uint8Array | null {
+  read: (tar: Uint8Array) => T | null,
+): T | null {
   const tar = gunzipTar(archive, opts);
-  return tar ? readTarEntry(tar, matcher, opts) : null;
+  return tar ? read(tar) : null;
 }
 
 export function readGzipTarEntryText(
@@ -341,8 +351,7 @@ export function readGzipTarEntryText(
   matcher: TarMemberMatcher,
   opts: GunzipTarOptions,
 ): string | null {
-  const tar = gunzipTar(archive, opts);
-  return tar ? readTarEntryText(tar, matcher, opts) : null;
+  return readFromGunzippedTar(archive, opts, (tar) => readTarEntryText(tar, matcher, opts));
 }
 
 export function readGzipTarEntryByBasenameText(
@@ -350,8 +359,9 @@ export function readGzipTarEntryByBasenameText(
   wantedBasename: string,
   opts: GunzipTarOptions,
 ): string | null {
-  const tar = gunzipTar(archive, opts);
-  return tar ? readTarEntryByBasenameText(tar, wantedBasename, opts) : null;
+  return readFromGunzippedTar(archive, opts, (tar) =>
+    readTarEntryByBasenameText(tar, wantedBasename, opts),
+  );
 }
 
 export function immutableRegistryBlobCacheControl(
@@ -367,9 +377,7 @@ export async function serveRegistryBlob(
   opts: ServeRegistryBlobOptions,
 ): Promise<Response> {
   if (!(await ctx.data.content.blobRefExists(opts))) {
-    const missing = opts.missing?.();
-    if (missing) return missing;
-    throw Errors.notFound();
+    return rejectMissing(opts);
   }
   const notModified =
     opts.notModified ??
@@ -397,11 +405,7 @@ export async function serveAssetBlob(
   opts: ServeAssetBlobOptions,
 ): Promise<Response> {
   const asset = await ctx.data.assets.findByScope({ role: opts.role, scope: opts.scope });
-  if (!asset) {
-    const missing = opts.missing?.();
-    if (missing) return missing;
-    throw Errors.notFound();
-  }
+  if (!asset) return rejectMissing(opts);
   return serveRegistryBlob(ctx, {
     ...opts,
     digest: asset.digest,
@@ -414,31 +418,15 @@ export async function serveVersionBlob<Metadata = unknown>(
   opts: ServeVersionBlobOptions<Metadata>,
 ): Promise<Response> {
   const pkg = await findRegistryPackage(ctx, opts.name);
-  if (!pkg) {
-    const missing = opts.missing?.();
-    if (missing) return missing;
-    throw Errors.notFound();
-  }
+  if (!pkg) return rejectMissing(opts);
   const row = await ctx.data.versions.findLive(pkg, opts.version);
-  if (!row) {
-    const missing = opts.missing?.();
-    if (missing) return missing;
-    throw Errors.notFound();
-  }
+  if (!row) return rejectMissing(opts);
   const metadata = opts.parseMetadata
     ? opts.parseMetadata(row.metadata)
     : (row.metadata as Metadata | null);
-  if (!metadata) {
-    const missing = opts.missing?.();
-    if (missing) return missing;
-    throw Errors.notFound();
-  }
+  if (!metadata) return rejectMissing(opts);
   const digest = opts.digest({ pkg, row, metadata });
-  if (!digest) {
-    const missing = opts.missing?.();
-    if (missing) return missing;
-    throw Errors.notFound();
-  }
+  if (!digest) return rejectMissing(opts);
   const contentType =
     typeof opts.contentType === "function"
       ? opts.contentType({ pkg, row, metadata })
@@ -456,6 +444,12 @@ function etagNotModified(etag: string): Response {
 
 function blockedByScanPolicy(): Response {
   return new Response("blocked by scan policy", { status: 403 });
+}
+
+function rejectMissing(opts: { missing?: () => Response }): Response {
+  const missing = opts.missing?.();
+  if (missing) return missing;
+  throw Errors.notFound();
 }
 
 export function findRegistryPackage(

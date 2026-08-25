@@ -10,6 +10,7 @@ import {
   Pill,
   VisibilityPill,
 } from "@/components/common";
+import { QueryBoundary } from "@/components/query-boundary";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -82,20 +83,11 @@ export function ReposPage() {
 
       <CreateRepositoryWizard open={showCreate} onOpenChange={setShowCreate} />
 
-      {repos.query.isLoading ? (
-        <Loading />
-      ) : repos.query.isError ? (
-        <EmptyState
-          icon={<Boxes className="size-5" />}
-          title="Couldn't load repositories"
-          description="Check your connection or permissions and try again."
-          action={
-            <Button variant="outline" size="sm" onClick={() => repos.query.refetch()}>
-              Retry
-            </Button>
-          }
-        />
-      ) : (
+      <QueryBoundary
+        query={repos.query}
+        icon={<Boxes className="size-5" />}
+        title="Couldn't load repositories"
+      >
         <Card className="py-0">
           <Table>
             <TableHeader>
@@ -164,7 +156,7 @@ export function ReposPage() {
             </div>
           )}
         </Card>
-      )}
+      </QueryBoundary>
     </div>
   );
 }

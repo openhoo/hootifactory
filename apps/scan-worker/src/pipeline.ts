@@ -17,14 +17,8 @@ import { dedupeFindings } from "./scan-policy";
 import { applyPolicyDecision, markSkippedClean, persistScanResult } from "./scan-results";
 import { scannerRuntimeFromEnv } from "./scan-runtime";
 
-export { dedupeFindings } from "./scan-policy";
 export { recordScanFailure } from "./scan-results";
-export {
-  externalContentScannerRequested,
-  scannerRuntimeFromEnv,
-  shouldFailForMissingExternalScanner,
-} from "./scan-runtime";
-export { mapWithBoundedConcurrency };
+export { scannerRuntimeFromEnv } from "./scan-runtime";
 
 const MANIFEST_REFERENCE_SCAN_CONCURRENCY = 3;
 const MAX_MANIFEST_GRAPH_MANIFESTS = 256;
@@ -121,6 +115,222 @@ async function loadScanContext(
   return { art, repo, module };
 }
 
+/** The optional per-module manifest-graph config driving CAS traversal scans. */
+type ManifestGraphConfig = NonNullable<
+  NonNullable<RegistryPlugin["scan"]>["contentAddressableManifestGraph"]
+>;
+
+/** Bounded-concurrency gate: serializes work to a fixed concurrency budget. */
+type AsyncLimiter = <T>(fn: () => Promise<T>) => Promise<T>;
+
+/**
+ * Everything the manifest-graph traversal and byte scans need from
+ * processScanInner, passed explicitly instead of captured from nested closure
+ * scope so the traversal stays readable and mockable in isolation.
+ */
+interface ManifestGraphScanContext {
+  repoId: string;
+  manifestGraph: ManifestGraphConfig | undefined;
+  loadManifestRaw: typeof loadContentAddressableManifestRaw;
+  scanReferencedBytes: AsyncLimiter;
+  scanReferencedManifests: AsyncLimiter;
+  scanBytes: typeof scanStoredBytes;
+  scannerRuntime: ScannerRuntime;
+  scannedBlobDigests: Set<string>;
+  blobStore: BlobByteStore | undefined;
+  /** Append findings discovered while scanning referenced payloads. */
+  pushFindings(findings: NormalizedFinding[]): void;
+  /** Record that at least one real payload was actually scanned. */
+  onScannedPayload(): void;
+}
+
+/** Scan one stored payload (the artifact bytes or a referenced CAS blob). */
+async function scanArtifactBytes(
+  ctx: ManifestGraphScanContext,
+  digest: string,
+  opts: { allowMissing?: boolean } = {},
+): Promise<boolean> {
+  const result = await ctx.scanBytes({
+    digest,
+    scannerRuntime: ctx.scannerRuntime,
+    scannedBlobDigests: ctx.scannedBlobDigests,
+    allowMissing: opts.allowMissing,
+    blobStore: ctx.blobStore,
+  });
+  ctx.pushFindings(result.findings);
+  if (result.scannedPayload) ctx.onScannedPayload();
+  return result.available;
+}
+
+/**
+ * Breadth-first traversal of the content-addressable manifest graph rooted at
+ * `digest`: scans every referenced blob payload under bounded concurrency and
+ * enforces the graph budgets fail-closed. Returns the reference count, or null
+ * when no graph is configured or the root manifest itself is missing.
+ */
+async function scanContentAddressableManifestReferences(
+  ctx: ManifestGraphScanContext,
+  digest: string,
+): Promise<number | null> {
+  const graph = ctx.manifestGraph;
+  if (!graph) return null;
+  const references = graph.references;
+  const seen = new Set<string>();
+  const queue: Array<{ digest: string; depth: number }> = [{ digest, depth: 0 }];
+  let next = 0;
+  let rootFound = false;
+  let referenceCount = 0;
+  let blobScanCount = 0;
+  let budgetExceeded = false;
+
+  async function scanQueuedManifest(manifestDigest: string, depth: number): Promise<void> {
+    return withSpan("scan.manifest_graph", { "artifact.digest": manifestDigest }, async (span) => {
+      if (budgetExceeded) {
+        span.setAttribute("scan.manifest_graph.budget_exceeded", true);
+        return;
+      }
+      if (seen.has(manifestDigest)) {
+        span.setAttribute("scan.manifest_graph.seen", true);
+        return;
+      }
+      if (seen.size >= MAX_MANIFEST_GRAPH_MANIFESTS || depth > MAX_MANIFEST_GRAPH_DEPTH) {
+        budgetExceeded = true;
+        span.setAttributes({
+          "scan.manifest_graph.budget_exceeded": true,
+          "scan.manifest_graph.depth": depth,
+          "scan.manifest_graph.unique_count": seen.size,
+        });
+        return;
+      }
+      seen.add(manifestDigest);
+      const manifest = await ctx.loadManifestRaw({
+        repositoryId: ctx.repoId,
+        digest: manifestDigest,
+      });
+      if (!manifest) {
+        span.setAttribute("scan.manifest_graph.found", false);
+        // A referenced child manifest that vanished from the content store
+        // means part of the declared manifest graph can never be scanned.
+        // Fail the scan instead of silently treating the branch as empty —
+        // otherwise a sibling branch's scannable blob lets the root scan
+        // persist a clean verdict over an incomplete graph. A missing ROOT
+        // keeps the legacy handling below (null → skip/no-payload path).
+        if (manifestDigest !== digest) {
+          throw new Error(
+            `referenced manifest ${manifestDigest} is missing from the content store`,
+          );
+        }
+        return;
+      }
+      if (manifestDigest === digest) rootFound = true;
+      span.setAttribute("scan.manifest_graph.found", true);
+      const refs = references(manifest.raw);
+      span.setAttributes({
+        "scan.manifest_graph.blob_refs": refs.blobs.length,
+        "scan.manifest_graph.manifest_refs": refs.manifests.length,
+      });
+      referenceCount += refs.blobs.length + refs.manifests.length;
+      if (referenceCount > MAX_MANIFEST_GRAPH_REFERENCES) {
+        budgetExceeded = true;
+        span.setAttribute("scan.manifest_graph.budget_exceeded", true);
+        return;
+      }
+      const remainingBlobBudget = MAX_MANIFEST_GRAPH_BLOB_SCANS - blobScanCount;
+      const blobRefs = remainingBlobBudget > 0 ? refs.blobs.slice(0, remainingBlobBudget) : [];
+      blobScanCount += blobRefs.length;
+      if (blobRefs.length < refs.blobs.length) {
+        budgetExceeded = true;
+        span.setAttribute("scan.manifest_graph.budget_exceeded", true);
+      }
+      await mapWithBoundedConcurrency(blobRefs, MANIFEST_REFERENCE_SCAN_CONCURRENCY, (blobDigest) =>
+        ctx.scanReferencedBytes(() => scanArtifactBytes(ctx, blobDigest)),
+      );
+      if (budgetExceeded) return;
+      for (const childDigest of refs.manifests) {
+        if (!seen.has(childDigest)) queue.push({ digest: childDigest, depth: depth + 1 });
+      }
+      span.setAttribute("scan.manifest_graph.reference_count", referenceCount);
+    });
+  }
+
+  // Settle ALL traversal loops before failing: a rejected manifest/blob scan
+  // must not abandon sibling worker loops mid-flight — their scanner
+  // subprocesses and temp-file work would keep running untracked while
+  // processScan reports failure and the outbox schedules a retry over them.
+  // Capture the first error, stop scheduling NEW manifests, drain whatever is
+  // in flight, then rethrow so the run still fails closed.
+  let firstTraversalError: unknown = null;
+  await Promise.all(
+    Array.from({ length: MANIFEST_REFERENCE_SCAN_CONCURRENCY }, async () => {
+      while (next < queue.length && firstTraversalError === null) {
+        const index = next;
+        next += 1;
+        const item = queue[index];
+        if (!item) continue;
+        try {
+          await ctx.scanReferencedManifests(() => scanQueuedManifest(item.digest, item.depth));
+        } catch (err) {
+          firstTraversalError ??= err;
+        }
+      }
+    }),
+  );
+  if (firstTraversalError !== null) throw firstTraversalError;
+
+  if (!rootFound) return null;
+  return withSpan(
+    "scan.manifest_reference_summary",
+    { "artifact.digest": digest },
+    async (span) => {
+      if (seen.has(digest)) {
+        span.setAttribute("scan.manifest_graph.unique_count", seen.size);
+      }
+      span.setAttribute("scan.manifest_graph.reference_count", referenceCount);
+      span.setAttribute("scan.manifest_graph.blob_scan_count", blobScanCount);
+      span.setAttribute("scan.manifest_graph.budget_exceeded", budgetExceeded);
+      if (budgetExceeded) {
+        // Fail closed: exceeding a traversal limit means some referenced
+        // payloads were never scanned, so this is a scan coverage failure,
+        // not a policy-input finding — an enforce policy that ignores 'high'
+        // severity would otherwise wave a partially scanned graph through as
+        // clean. Throwing routes the artifact into recordScanFailure /
+        // markFailed instead of a successful policy decision.
+        throw new Error(
+          `OCI manifest graph scan budget exceeded for ${digest}: ` +
+            `${seen.size} unique manifests, ${referenceCount} references, ` +
+            `${blobScanCount} blob scans (limits: manifests=${MAX_MANIFEST_GRAPH_MANIFESTS}, ` +
+            `depth=${MAX_MANIFEST_GRAPH_DEPTH}, references=${MAX_MANIFEST_GRAPH_REFERENCES}, ` +
+            `blobScans=${MAX_MANIFEST_GRAPH_BLOB_SCANS})`,
+        );
+      }
+      return referenceCount;
+    },
+  );
+}
+
+/** True when this artifact's package version was soft-deleted (skip signal). */
+async function isDeletedPackageVersion(
+  dbClient: typeof db,
+  repositoryId: string,
+  artifactName: string | null,
+  artifactVersion: string | null,
+): Promise<boolean> {
+  if (!artifactName || !artifactVersion) return false;
+  const [version] = await dbClient
+    .select({ deletedAt: packageVersions.deletedAt })
+    .from(packages)
+    .innerJoin(packageVersions, eq(packageVersions.packageId, packages.id))
+    .where(
+      and(
+        eq(packages.repositoryId, repositoryId),
+        eq(packages.name, artifactName),
+        eq(packageVersions.version, artifactVersion),
+      ),
+    )
+    .limit(1);
+  return version?.deletedAt != null;
+}
+
 async function processScanInner(
   artifactId: string,
   scannerRuntime: ScannerRuntime,
@@ -132,7 +342,6 @@ async function processScanInner(
     pipelineDeps.lookupRegistryPlugin ?? ((moduleId) => registryPlugins.lookup(moduleId));
   const loadManifestRaw =
     pipelineDeps.loadContentAddressableManifestRaw ?? loadContentAddressableManifestRaw;
-  const scanBytes = pipelineDeps.scanStoredBytes ?? scanStoredBytes;
   const collectDeps = pipelineDeps.collectPackageDependencies ?? collectPackageDependencies;
   const persist = pipelineDeps.persistScanResult ?? persistScanResult;
   const applyPolicy = pipelineDeps.applyPolicyDecision ?? applyPolicyDecision;
@@ -160,195 +369,37 @@ async function processScanInner(
   const manifestGraph = module.scan?.contentAddressableManifestGraph;
 
   let scannedBytePayload = false;
-  async function scanArtifactBytes(
-    digest: string,
-    opts: { allowMissing?: boolean } = {},
-  ): Promise<boolean> {
-    const result = await scanBytes({
-      digest,
-      scannerRuntime,
-      scannedBlobDigests,
-      allowMissing: opts.allowMissing,
-      blobStore: store,
-    });
-    found.push(...result.findings);
-    if (result.scannedPayload) scannedBytePayload = true;
-    return result.available;
-  }
-
-  async function scanContentAddressableManifestReferences(digest: string): Promise<number | null> {
-    const graph = manifestGraph;
-    if (!graph) return null;
-    const references = graph.references;
-    const seen = new Set<string>();
-    const queue: Array<{ digest: string; depth: number }> = [{ digest, depth: 0 }];
-    let next = 0;
-    let rootFound = false;
-    let referenceCount = 0;
-    let blobScanCount = 0;
-    let budgetExceeded = false;
-
-    async function scanQueuedManifest(manifestDigest: string, depth: number): Promise<void> {
-      return withSpan(
-        "scan.manifest_graph",
-        { "artifact.digest": manifestDigest },
-        async (span) => {
-          if (budgetExceeded) {
-            span.setAttribute("scan.manifest_graph.budget_exceeded", true);
-            return;
-          }
-          if (seen.has(manifestDigest)) {
-            span.setAttribute("scan.manifest_graph.seen", true);
-            return;
-          }
-          if (seen.size >= MAX_MANIFEST_GRAPH_MANIFESTS || depth > MAX_MANIFEST_GRAPH_DEPTH) {
-            budgetExceeded = true;
-            span.setAttributes({
-              "scan.manifest_graph.budget_exceeded": true,
-              "scan.manifest_graph.depth": depth,
-              "scan.manifest_graph.unique_count": seen.size,
-            });
-            return;
-          }
-          seen.add(manifestDigest);
-          const manifest = await loadManifestRaw({
-            repositoryId: repoId,
-            digest: manifestDigest,
-          });
-          if (!manifest) {
-            span.setAttribute("scan.manifest_graph.found", false);
-            // A referenced child manifest that vanished from the content store
-            // means part of the declared manifest graph can never be scanned.
-            // Fail the scan instead of silently treating the branch as empty —
-            // otherwise a sibling branch's scannable blob lets the root scan
-            // persist a clean verdict over an incomplete graph. A missing ROOT
-            // keeps the legacy handling below (null → skip/no-payload path).
-            if (manifestDigest !== digest) {
-              throw new Error(
-                `referenced manifest ${manifestDigest} is missing from the content store`,
-              );
-            }
-            return;
-          }
-          if (manifestDigest === digest) rootFound = true;
-          span.setAttribute("scan.manifest_graph.found", true);
-          const refs = references(manifest.raw);
-          span.setAttributes({
-            "scan.manifest_graph.blob_refs": refs.blobs.length,
-            "scan.manifest_graph.manifest_refs": refs.manifests.length,
-          });
-          referenceCount += refs.blobs.length + refs.manifests.length;
-          if (referenceCount > MAX_MANIFEST_GRAPH_REFERENCES) {
-            budgetExceeded = true;
-            span.setAttribute("scan.manifest_graph.budget_exceeded", true);
-            return;
-          }
-          const remainingBlobBudget = MAX_MANIFEST_GRAPH_BLOB_SCANS - blobScanCount;
-          const blobRefs = remainingBlobBudget > 0 ? refs.blobs.slice(0, remainingBlobBudget) : [];
-          blobScanCount += blobRefs.length;
-          if (blobRefs.length < refs.blobs.length) {
-            budgetExceeded = true;
-            span.setAttribute("scan.manifest_graph.budget_exceeded", true);
-          }
-          await mapWithBoundedConcurrency(
-            blobRefs,
-            MANIFEST_REFERENCE_SCAN_CONCURRENCY,
-            (blobDigest) => scanReferencedBytes(() => scanArtifactBytes(blobDigest)),
-          );
-          if (budgetExceeded) return;
-          for (const childDigest of refs.manifests) {
-            if (!seen.has(childDigest)) queue.push({ digest: childDigest, depth: depth + 1 });
-          }
-          span.setAttribute("scan.manifest_graph.reference_count", referenceCount);
-        },
-      );
-    }
-
-    // Settle ALL traversal loops before failing: a rejected manifest/blob scan
-    // must not abandon sibling worker loops mid-flight — their scanner
-    // subprocesses and temp-file work would keep running untracked while
-    // processScan reports failure and the outbox schedules a retry over them.
-    // Capture the first error, stop scheduling NEW manifests, drain whatever is
-    // in flight, then rethrow so the run still fails closed.
-    let firstTraversalError: unknown = null;
-    await Promise.all(
-      Array.from({ length: MANIFEST_REFERENCE_SCAN_CONCURRENCY }, async () => {
-        while (next < queue.length && firstTraversalError === null) {
-          const index = next;
-          next += 1;
-          const item = queue[index];
-          if (!item) continue;
-          try {
-            await scanReferencedManifests(() => scanQueuedManifest(item.digest, item.depth));
-          } catch (err) {
-            firstTraversalError ??= err;
-          }
-        }
-      }),
-    );
-    if (firstTraversalError !== null) throw firstTraversalError;
-
-    if (!rootFound) return null;
-    return withSpan(
-      "scan.manifest_reference_summary",
-      { "artifact.digest": digest },
-      async (span) => {
-        if (seen.has(digest)) {
-          span.setAttribute("scan.manifest_graph.unique_count", seen.size);
-        }
-        span.setAttribute("scan.manifest_graph.reference_count", referenceCount);
-        span.setAttribute("scan.manifest_graph.blob_scan_count", blobScanCount);
-        span.setAttribute("scan.manifest_graph.budget_exceeded", budgetExceeded);
-        if (budgetExceeded) {
-          // Fail closed: exceeding a traversal limit means some referenced
-          // payloads were never scanned, so this is a scan coverage failure,
-          // not a policy-input finding — an enforce policy that ignores 'high'
-          // severity would otherwise wave a partially scanned graph through as
-          // clean. Throwing routes the artifact into recordScanFailure /
-          // markFailed instead of a successful policy decision.
-          throw new Error(
-            `OCI manifest graph scan budget exceeded for ${digest}: ` +
-              `${seen.size} unique manifests, ${referenceCount} references, ` +
-              `${blobScanCount} blob scans (limits: manifests=${MAX_MANIFEST_GRAPH_MANIFESTS}, ` +
-              `depth=${MAX_MANIFEST_GRAPH_DEPTH}, references=${MAX_MANIFEST_GRAPH_REFERENCES}, ` +
-              `blobScans=${MAX_MANIFEST_GRAPH_BLOB_SCANS})`,
-          );
-        }
-        return referenceCount;
-      },
-    );
-  }
-
-  async function isDeletedPackageVersion(): Promise<boolean> {
-    if (!artName || !artVersion) return false;
-    const [version] = await dbClient
-      .select({ deletedAt: packageVersions.deletedAt })
-      .from(packages)
-      .innerJoin(packageVersions, eq(packageVersions.packageId, packages.id))
-      .where(
-        and(
-          eq(packages.repositoryId, repoId),
-          eq(packages.name, artName),
-          eq(packageVersions.version, artVersion),
-        ),
-      )
-      .limit(1);
-    return version?.deletedAt != null;
-  }
+  const graphScanContext: ManifestGraphScanContext = {
+    repoId,
+    scanBytes: pipelineDeps.scanStoredBytes ?? scanStoredBytes,
+    manifestGraph,
+    loadManifestRaw,
+    scanReferencedBytes,
+    scanReferencedManifests,
+    scannerRuntime,
+    scannedBlobDigests,
+    blobStore: store,
+    pushFindings: (findings) => {
+      found.push(...findings);
+    },
+    onScannedPayload: () => {
+      scannedBytePayload = true;
+    },
+  };
 
   const scansManifestGraph = Boolean(manifestGraph);
-  const scannedDirectBytes = await scanArtifactBytes(art.digest, {
+  const scannedDirectBytes = await scanArtifactBytes(graphScanContext, art.digest, {
     allowMissing: scansManifestGraph,
   });
   let scannedManifestGraph = false;
   let manifestReferenceCount = 0;
   if (!scannedDirectBytes && scansManifestGraph) {
-    const refs = await scanContentAddressableManifestReferences(art.digest);
+    const refs = await scanContentAddressableManifestReferences(graphScanContext, art.digest);
     scannedManifestGraph = refs !== null;
     manifestReferenceCount = refs ?? 0;
   }
   if (!scannedBytePayload && Object.keys(deps).length === 0 && found.length === 0) {
-    if (await isDeletedPackageVersion()) {
+    if (await isDeletedPackageVersion(dbClient, repoId, artName, artVersion)) {
       await markSkipped(art, "package_version_deleted", dbClient);
       return;
     }

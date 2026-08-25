@@ -13,6 +13,7 @@ import {
   VirtualMemberOrgMismatchError,
 } from "@hootifactory/registry-platform/repositories";
 import type { Hono } from "hono";
+import { auditSuccess } from "../lib/audit-success";
 import type { AppEnv } from "../types";
 import {
   dataResponse,
@@ -28,7 +29,6 @@ import {
   validateVirtualMemberCandidate,
   validateVirtualMemberParent,
 } from "./api-v1-virtual-members";
-import { AUDIT_RESULT, audit } from "./http";
 
 export function registerApiV1RepositoryConfigRoutes(apiV1Router: Hono<AppEnv>) {
   apiV1Router.post(
@@ -65,14 +65,15 @@ export function registerApiV1RepositoryConfigRoutes(apiV1Router: Hono<AppEnv>) {
         return errorResponse(c, upstreamUrl.status, "BAD_REQUEST", upstreamUrl.error);
       }
       await addUpstream(access.repo.id, upstreamUrl.url, parsedBody.data.priority ?? 0);
-      audit(c, {
+      auditSuccess(c, {
         orgId: access.repo.orgId,
         action: "repository.upstream.add",
-        result: AUDIT_RESULT.success,
         resourceType: "repository",
         resourceId: access.repo.id,
-        principal: c.get("principal"),
-        detail: { url: redactUrlCredentials(parsedBody.data.url), priority: parsedBody.data.priority ?? 0 },
+        detail: {
+          url: redactUrlCredentials(parsedBody.data.url),
+          priority: parsedBody.data.priority ?? 0,
+        },
       });
       return dataResponse(c, { ok: true }, 201);
     },
@@ -141,13 +142,11 @@ export function registerApiV1RepositoryConfigRoutes(apiV1Router: Hono<AppEnv>) {
         }
         throw err;
       }
-      audit(c, {
+      auditSuccess(c, {
         orgId: access.repo.orgId,
         action: "repository.member.add",
-        result: AUDIT_RESULT.success,
         resourceType: "repository",
         resourceId: access.repo.id,
-        principal: c.get("principal"),
         detail: {
           memberRepoId: memberValidation.member.id,
           position: parsedBody.data.position ?? 0,

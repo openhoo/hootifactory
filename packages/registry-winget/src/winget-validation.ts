@@ -59,6 +59,7 @@ export const WingetInstallerTypeSchema = z.enum([
   "wix",
   "burn",
   "pwa",
+  "portable",
   "msstore",
 ]);
 

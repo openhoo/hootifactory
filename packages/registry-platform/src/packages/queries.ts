@@ -217,23 +217,17 @@ export async function listLivePackageVersionsForPackages(
     .from(packageVersions)
     .where(and(inArray(packageVersions.packageId, ids), isNull(packageVersions.deletedAt)));
   const rows =
-    opts.orderByCreated === "asc"
+    opts.orderByCreated === "desc"
       ? await query.orderBy(
+          asc(packageVersions.packageId),
+          desc(packageVersions.createdAt),
+          desc(packageVersions.id),
+        )
+      : await query.orderBy(
           asc(packageVersions.packageId),
           asc(packageVersions.createdAt),
           asc(packageVersions.id),
-        )
-      : opts.orderByCreated === "desc"
-        ? await query.orderBy(
-            asc(packageVersions.packageId),
-            desc(packageVersions.createdAt),
-            desc(packageVersions.id),
-          )
-        : await query.orderBy(
-            asc(packageVersions.packageId),
-            asc(packageVersions.createdAt),
-            asc(packageVersions.id),
-          );
+        );
   for (const row of rows) {
     byPackageId.get(row.packageId)?.push(row);
   }

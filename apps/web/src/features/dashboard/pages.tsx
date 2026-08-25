@@ -2,10 +2,10 @@ import { Link } from "@tanstack/react-router";
 import { Boxes, Building2, ChevronRight, Layers, Plus, ShieldCheck } from "lucide-react";
 import { useMemo } from "react";
 import { EmptyState, ModuleBadge, PageTitle, StatCard, VisibilityPill } from "@/components/common";
+import { QueryBoundary } from "@/components/query-boundary";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useOrg, useRepos } from "@/features/orgs/context";
-import { Loading } from "@/layout/app-shell";
 
 export function DashboardPage() {
   const { selected } = useOrg();
@@ -76,52 +76,45 @@ export function DashboardPage() {
             </Button>
           </CardHeader>
           <CardContent>
-            {repos.isLoading ? (
-              <Loading />
-            ) : repos.isError ? (
-              <EmptyState
-                icon={<Boxes className="size-5" />}
-                title="Couldn't load repositories"
-                description="Check your connection or permissions and try again."
-                action={
-                  <Button variant="outline" size="sm" onClick={() => repos.refetch()}>
-                    Retry
-                  </Button>
-                }
-              />
-            ) : list.length ? (
-              <ul className="-my-1 divide-y divide-border">
-                {list.slice(0, 6).map((r) => (
-                  <li key={r.id} className="flex items-center justify-between gap-3 py-2.5">
-                    <Link
-                      to="/repositories/$repoId"
-                      params={{ repoId: r.id }}
-                      className="truncate text-sm font-medium hover:text-primary hover:underline"
-                    >
-                      {r.name}
-                    </Link>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <ModuleBadge moduleId={r.moduleId} />
-                      <VisibilityPill visibility={r.visibility} />
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <EmptyState
-                icon={<Boxes className="size-5" />}
-                title="No repositories yet"
-                description="Create your first repository to start publishing packages."
-                action={
-                  <Button asChild size="sm">
-                    <Link to="/repositories">
-                      <Plus />
-                      New repository
-                    </Link>
-                  </Button>
-                }
-              />
-            )}
+            <QueryBoundary
+              query={repos}
+              icon={<Boxes className="size-5" />}
+              title="Couldn't load repositories"
+            >
+              {list.length ? (
+                <ul className="-my-1 divide-y divide-border">
+                  {list.slice(0, 6).map((r) => (
+                    <li key={r.id} className="flex items-center justify-between gap-3 py-2.5">
+                      <Link
+                        to="/repositories/$repoId"
+                        params={{ repoId: r.id }}
+                        className="truncate text-sm font-medium hover:text-primary hover:underline"
+                      >
+                        {r.name}
+                      </Link>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <ModuleBadge moduleId={r.moduleId} />
+                        <VisibilityPill visibility={r.visibility} />
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <EmptyState
+                  icon={<Boxes className="size-5" />}
+                  title="No repositories yet"
+                  description="Create your first repository to start publishing packages."
+                  action={
+                    <Button asChild size="sm">
+                      <Link to="/repositories">
+                        <Plus />
+                        New repository
+                      </Link>
+                    </Button>
+                  }
+                />
+              )}
+            </QueryBoundary>
           </CardContent>
         </Card>
 

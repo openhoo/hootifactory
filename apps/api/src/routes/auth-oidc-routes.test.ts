@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { signHmacPayload, verifyHmacPayload } from "@hootifactory/auth";
 import { loadEnv } from "@hootifactory/config";
 import { Hono } from "hono";
 import type { AppEnv } from "../types";
@@ -69,6 +70,8 @@ mock.module("@hootifactory/auth", () => ({
   signOidcState: (state: unknown) => JSON.stringify(state),
   syncOidcUser,
   verifyOidcState: () => callbackState,
+  signHmacPayload,
+  verifyHmacPayload,
 }));
 mock.module("./auth-helpers", () => ({
   oidcConfig: () => (oidcEnabled ? { issuer: "https://idp.test" } : null),

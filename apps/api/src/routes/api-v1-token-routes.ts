@@ -20,6 +20,7 @@ import {
   V1TokenSecretResponseSchema,
 } from "@hootifactory/contracts";
 import type { Hono } from "hono";
+import { auditSuccess } from "../lib/audit-success";
 import type { AppEnv } from "../types";
 import { tokenDto } from "./api-v1-dto";
 import {
@@ -37,7 +38,6 @@ import {
   validatePagination,
   validateV1,
 } from "./api-v1-helpers";
-import { AUDIT_RESULT, audit } from "./http";
 
 export function registerApiV1TokenRoutes(apiV1Router: Hono<AppEnv>) {
   apiV1Router.get(
@@ -117,13 +117,11 @@ export function registerApiV1TokenRoutes(apiV1Router: Hono<AppEnv>) {
         grants: request.grants,
         expiresAt: request.expiresAt,
       });
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "token.create",
-        result: AUDIT_RESULT.success,
         resourceType: "token",
         resourceId: token.id,
-        principal: user.principal,
         detail: { name: token.name, type: token.type },
       });
       return dataResponse(
@@ -177,13 +175,11 @@ export function registerApiV1TokenRoutes(apiV1Router: Hono<AppEnv>) {
       if (!decision.allowed) return authorizationDenied(c, decision);
       const rotated = await rotateToken(token.id, principalActor(c.get("principal")));
       if (!rotated) return errorResponse(c, 404, "NOT_FOUND", "token not found");
-      audit(c, {
+      auditSuccess(c, {
         orgId: token.orgId,
         action: "token.rotate",
-        result: AUDIT_RESULT.success,
         resourceType: "token",
         resourceId: token.id,
-        principal: c.get("principal"),
       });
       return dataResponse(c, {
         token: tokenDto(rotated.token, null, await getTokenGrants(rotated.token.id)),
@@ -212,13 +208,11 @@ export function registerApiV1TokenRoutes(apiV1Router: Hono<AppEnv>) {
       const decision = await tokenResourceDecision(c.get("principal"), token, "delete");
       if (!decision.allowed) return authorizationDenied(c, decision);
       await revokeToken(token.id, principalActor(c.get("principal")), "revoked via api v1");
-      audit(c, {
+      auditSuccess(c, {
         orgId: token.orgId,
         action: "token.revoke",
-        result: AUDIT_RESULT.success,
         resourceType: "token",
         resourceId: token.id,
-        principal: c.get("principal"),
       });
       return dataResponse(c, { ok: true });
     },

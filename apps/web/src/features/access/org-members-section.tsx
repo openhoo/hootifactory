@@ -2,7 +2,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { UserPlus, Users } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { EmptyState, Field, SubmitButton } from "@/components/common";
+import { Field, SubmitButton } from "@/components/common";
+import { QueryBoundary } from "@/components/query-boundary";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -15,7 +16,6 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useOrg } from "@/features/orgs/context";
-import { Loading } from "@/layout/app-shell";
 import { api, apiErrorMessage } from "@/lib/api";
 import { displayUser, usePermissions } from "./shared";
 
@@ -81,20 +81,11 @@ export function OrgMembersSection() {
             Add
           </SubmitButton>
         </form>
-        {membersQ.isLoading ? (
-          <Loading />
-        ) : membersQ.isError ? (
-          <EmptyState
-            icon={<Users className="size-5" />}
-            title="Couldn't load members"
-            description="Check your connection or permissions and try again."
-            action={
-              <Button variant="outline" size="sm" onClick={() => membersQ.refetch()}>
-                Retry
-              </Button>
-            }
-          />
-        ) : (
+        <QueryBoundary
+          query={membersQ}
+          icon={<Users className="size-5" />}
+          title="Couldn't load members"
+        >
           <Table>
             <TableHeader>
               <TableRow>
@@ -124,7 +115,7 @@ export function OrgMembersSection() {
               ))}
             </TableBody>
           </Table>
-        )}
+        </QueryBoundary>
       </CardContent>
     </Card>
   );

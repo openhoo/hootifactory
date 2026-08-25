@@ -251,6 +251,76 @@ describe("RubygemsAdapter", () => {
     expect((updated?.index as Record<string, unknown>).yanked).toBe(true);
   });
 
+  test("yank normalizes the default ruby platform away like the push path", async () => {
+    const ctx = createTestRegistryContext();
+    ctx.data.packages.findByName = async () => packageRow("hooty");
+    const keys: string[] = [];
+    ctx.data.versions.findLive = async (_pkg, key) => {
+      keys.push(key);
+      return versionRow("1.0.0", { index: { name: "hooty", version: "1.0.0", yanked: false } });
+    };
+    let updated: Record<string, unknown> | undefined;
+    ctx.data.versions.updateMetadata = async (_row, metadata) => {
+      updated = metadata as Record<string, unknown>;
+    };
+    const adapter = new RubygemsAdapter();
+    const res = await adapter.handle(
+      createTestRouteMatch({
+        method: "DELETE",
+        pattern: "/api/v1/gems/yank",
+        handlerId: "yank",
+      }),
+      new Request(
+        "https://registry.test/api/v1/gems/yank?gem_name=hooty&version=1.0.0&platform=ruby",
+        { method: "DELETE" },
+      ),
+      ctx,
+    );
+    expect(res.status).toBe(200);
+    expect(keys).toEqual(["1.0.0"]);
+    expect(await res.text()).toBe("Yanked gem: hooty (1.0.0)");
+    expect((updated?.index as Record<string, unknown>).yanked).toBe(true);
+  });
+
+  test("unyank normalizes ruby platform but keeps native platforms in the lookup key", async () => {
+    const ctx = createTestRegistryContext();
+    ctx.data.packages.findByName = async () => packageRow("hooty");
+    const keys: string[] = [];
+    ctx.data.versions.findLive = async (_pkg, key) => {
+      keys.push(key);
+      return versionRow("1.0.0", { index: { name: "hooty", version: "1.0.0", yanked: true } });
+    };
+    const adapter = new RubygemsAdapter();
+    const resRuby = await adapter.handle(
+      createTestRouteMatch({
+        method: "PUT",
+        pattern: "/api/v1/gems/unyank",
+        handlerId: "unyank",
+      }),
+      new Request(
+        "https://registry.test/api/v1/gems/unyank?gem_name=hooty&version=1.0.0&platform=ruby",
+        { method: "PUT" },
+      ),
+      ctx,
+    );
+    expect(resRuby.status).toBe(200);
+    expect(await resRuby.text()).toBe("Unyanked gem: hooty (1.0.0)");
+    const resNative = await adapter.handle(
+      createTestRouteMatch({
+        method: "PUT",
+        pattern: "/api/v1/gems/unyank",
+        handlerId: "unyank",
+      }),
+      new Request(
+        "https://registry.test/api/v1/gems/unyank?gem_name=hooty&version=1.0.0&platform=x86_64-linux",
+        { method: "PUT" },
+      ),
+      ctx,
+    );
+    expect(resNative.status).toBe(200);
+    expect(keys).toEqual(["1.0.0", "1.0.0-x86_64-linux"]);
+  });
+
   test("reads yank parameters from a form-encoded body when absent from the query", async () => {
     const ctx = createTestRegistryContext();
     ctx.data.packages.findByName = async (name) => (name === "hooty" ? packageRow("hooty") : null);

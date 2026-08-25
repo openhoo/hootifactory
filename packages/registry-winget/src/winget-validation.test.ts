@@ -137,6 +137,42 @@ describe("winget validation", () => {
       }).success,
     ).toBe(false);
   });
+
+  test("InstallerType: portable is accepted again and unknown types still fail", () => {
+    // Regression guard: wave-1 hardening swapped "portable" for "msstore",
+    // turning previously-valid portable publishes into schema rejections.
+    // Both are real winget InstallerTypes and must be accepted.
+    expect(
+      WingetPublishManifestSchema.safeParse({
+        PackageVersion: "1.0.0",
+        Publisher: "Acme",
+        PackageName: "Widget",
+        InstallerType: "portable",
+      }).success,
+    ).toBe(true);
+    expect(
+      WingetPublishManifestSchema.safeParse({
+        PackageVersion: "1.0.0",
+        Publisher: "Acme",
+        PackageName: "Widget",
+        InstallerType: "msstore",
+      }).success,
+    ).toBe(true);
+    // The version-meta schema shares the enum; portable round-trips there too.
+    expect(parseWingetVersionMeta({ ...META, installerType: "portable" })).toEqual({
+      ...META,
+      installerType: "portable",
+    });
+    // Unknown installer types must keep failing.
+    expect(
+      WingetPublishManifestSchema.safeParse({
+        PackageVersion: "1.0.0",
+        Publisher: "Acme",
+        PackageName: "Widget",
+        InstallerType: "notatype",
+      }).success,
+    ).toBe(false);
+  });
 });
 
 describe("winget documents", () => {

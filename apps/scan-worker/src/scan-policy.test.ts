@@ -27,7 +27,7 @@ describe("scan policy helpers", () => {
     ]);
 
     expect(findings).toHaveLength(2);
-    expect(findings[0]?.severity).toBe("high");
+    expect(findings[0]?.severity).toBe("critical");
     expect(findings[1]?.type).toBe("malware");
   });
 

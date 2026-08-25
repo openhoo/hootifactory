@@ -140,6 +140,18 @@ class AnsibleAdapterState {
     return this.storedRows(await ctx.data.versions.listLive(pkg, { orderByCreated: "asc" }));
   }
 
+  /** Shared namespace/name validation prologue: schema checks, 400s, and fqcn. */
+  private parseCollectionParams(
+    namespaceRaw: string,
+    nameRaw: string,
+  ): { ok: true; ns: string; nm: string; fqcn: string } | { ok: false; response: Response } {
+    const ns = parseAnsibleParam(AnsibleNamespaceSchema, namespaceRaw, "invalid Ansible namespace");
+    if (!ns.ok) return ns;
+    const nm = parseAnsibleParam(AnsibleNameSchema, nameRaw, "invalid Ansible collection name");
+    if (!nm.ok) return nm;
+    return { ok: true, ns: ns.value, nm: nm.value, fqcn: collectionFqcn(ns.value, nm.value) };
+  }
+
   /** `GET /api/v3/collections/:namespace/:name/` — the collection summary. */
   async summary(
     namespaceRaw: string,
@@ -147,20 +159,17 @@ class AnsibleAdapterState {
     req: Request,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const ns = parseAnsibleParam(AnsibleNamespaceSchema, namespaceRaw, "invalid Ansible namespace");
-    if (!ns.ok) return ns.response;
-    const nm = parseAnsibleParam(AnsibleNameSchema, nameRaw, "invalid Ansible collection name");
-    if (!nm.ok) return nm.response;
-    const fqcn = collectionFqcn(ns.value, nm.value);
-    const versions = await this.storedVersions(fqcn, ctx);
+    const params = this.parseCollectionParams(namespaceRaw, nameRaw);
+    if (!params.ok) return params.response;
+    const versions = await this.storedVersions(params.fqcn, ctx);
     const summary = buildCollectionSummary({
-      namespace: ns.value,
-      name: nm.value,
+      namespace: params.ns,
+      name: params.nm,
       versions,
       baseUrl: ctx.baseUrl,
       mountPath: ctx.repo.mountPath,
     });
-    if (!summary) return ansibleNotFound(`collection ${fqcn} not found`);
+    if (!summary) return ansibleNotFound(`collection ${params.fqcn} not found`);
     return jsonResponseWithEtag(req, summary);
   }
 
@@ -171,13 +180,10 @@ class AnsibleAdapterState {
     req: Request,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const ns = parseAnsibleParam(AnsibleNamespaceSchema, namespaceRaw, "invalid Ansible namespace");
-    if (!ns.ok) return ns.response;
-    const nm = parseAnsibleParam(AnsibleNameSchema, nameRaw, "invalid Ansible collection name");
-    if (!nm.ok) return nm.response;
-    const fqcn = collectionFqcn(ns.value, nm.value);
-    const versions = await this.storedVersions(fqcn, ctx);
-    if (versions.length === 0) return ansibleNotFound(`collection ${fqcn} not found`);
+    const params = this.parseCollectionParams(namespaceRaw, nameRaw);
+    if (!params.ok) return params.response;
+    const versions = await this.storedVersions(params.fqcn, ctx);
+    if (versions.length === 0) return ansibleNotFound(`collection ${params.fqcn} not found`);
     const url = new URL(req.url);
     const limit = Math.max(
       1,
@@ -185,8 +191,8 @@ class AnsibleAdapterState {
     );
     const offset = parsePositiveInt(url.searchParams.get("offset"), 0);
     const list = buildVersionList({
-      namespace: ns.value,
-      name: nm.value,
+      namespace: params.ns,
+      name: params.nm,
       versions,
       mountPath: ctx.repo.mountPath,
       limit,
@@ -203,25 +209,22 @@ class AnsibleAdapterState {
     req: Request,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const ns = parseAnsibleParam(AnsibleNamespaceSchema, namespaceRaw, "invalid Ansible namespace");
-    if (!ns.ok) return ns.response;
-    const nm = parseAnsibleParam(AnsibleNameSchema, nameRaw, "invalid Ansible collection name");
-    if (!nm.ok) return nm.response;
+    const params = this.parseCollectionParams(namespaceRaw, nameRaw);
+    if (!params.ok) return params.response;
     const ver = parseAnsibleParam(AnsibleVersionSchema, versionRaw, "invalid SemVer version");
     if (!ver.ok) return ver.response;
-    const fqcn = collectionFqcn(ns.value, nm.value);
-    const pkg = await ctx.data.packages.findByName(fqcn);
-    if (!pkg) return ansibleNotFound(`collection ${fqcn} not found`);
+    const pkg = await ctx.data.packages.findByName(params.fqcn);
+    if (!pkg) return ansibleNotFound(`collection ${params.fqcn} not found`);
     const row = await ctx.data.versions.findLive(pkg, ver.value);
     const metadata = parseAnsibleVersionMeta(row?.metadata);
     if (!metadata) {
-      return ansibleNotFound(`version ${ver.value} of collection ${fqcn} not found`);
+      return ansibleNotFound(`version ${ver.value} of collection ${params.fqcn} not found`);
     }
     return jsonResponseWithEtag(
       req,
       buildVersionDetail({
-        namespace: ns.value,
-        name: nm.value,
+        namespace: params.ns,
+        name: params.nm,
         version: ver.value,
         metadata,
         baseUrl: ctx.baseUrl,
@@ -344,7 +347,15 @@ const ansibleDefinition = registryAdapter("ansible")
       .capabilities("virtualizable")
       .errorResponseKind("errorsDetail")
       .compressible({
-        handlers: ["root", "v3Root", "collectionsIndex", "summary", "versions", "version", "import"],
+        handlers: [
+          "root",
+          "v3Root",
+          "collectionsIndex",
+          "summary",
+          "versions",
+          "version",
+          "import",
+        ],
         contentTypes: ["application/json"],
       }),
   )

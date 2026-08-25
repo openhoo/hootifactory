@@ -9,7 +9,6 @@ import {
   sql,
 } from "@hootifactory/db";
 import { DIGEST_RE, registryPlugins, z } from "@hootifactory/registry";
-import { blobStore } from "@hootifactory/storage";
 import { deleteUnreferencedCasBlob } from "../content";
 import { adjustArtifactsUsedTx, adjustStorageUsedTx } from "../governance/quota";
 import {
@@ -335,6 +334,7 @@ export async function applyRetention(repositoryId: string, keepLastN: number): P
   });
 
   // Delete reclaimed objects from the CAS only if no concurrent upload reactivated them.
-  for (const digest of casToDelete) await deleteUnreferencedCasBlob({ blobs: blobStore }, digest);
+  // No request context exists in this background sweep.
+  for (const digest of casToDelete) await deleteUnreferencedCasBlob(undefined, digest);
   return pruned;
 }

@@ -5,6 +5,7 @@ import {
   type RegistryRequestContext,
   type RegistryRouteParamSpec,
   registryAdapter,
+  requireRegistryPackage,
   serveRegistryBlob,
 } from "@hootifactory/registry";
 import { conanAuthenticate, conanCheckCredentials, conanPing } from "./conan-auth";
@@ -90,10 +91,6 @@ function routeReference(params: {
  * keyed by reference+revision+filename, modelled as a hootifactory version row.
  */
 class ConanAdapterState {
-  private async findRecipe(ctx: RegistryRequestContext, reference: ConanReference) {
-    return ctx.data.packages.findByName(referenceToPackageName(reference));
-  }
-
   /** All live revision rows of one kind under a recipe, newest first. */
   private async revisionsOfKind(
     ctx: RegistryRequestContext,
@@ -118,24 +115,63 @@ class ConanAdapterState {
     return metas;
   }
 
-  /** GET .../revisions — list recipe revisions newest-first. */
-  async recipeRevisions(reference: ConanReference, ctx: RegistryRequestContext): Promise<Response> {
-    const pkg = await this.findRecipe(ctx, reference);
-    if (!pkg) throw Errors.notFound();
-    const metas = await this.revisionsOfKind(ctx, pkg, "recipe");
+  /** Shared find-or-404 on the package stored under a conan reference. */
+  private requireRecipe(ctx: RegistryRequestContext, reference: ConanReference) {
+    return requireRegistryPackage(ctx, referenceToPackageName(reference));
+  }
+
+  /** GET .../revisions for either kind — the newest-first revision list. */
+  private async revisionList(
+    ctx: RegistryRequestContext,
+    reference: ConanReference,
+    kind: "recipe" | "package",
+    field: "rrev" | "prev",
+    pkgScope?: { rrev: string; packageId: string },
+  ): Promise<Response> {
+    const pkg = await this.requireRecipe(ctx, reference);
+    const metas = await this.revisionsOfKind(ctx, pkg, kind, pkgScope);
     if (metas.length === 0) throw Errors.notFound();
     return conanJsonResponse({
-      revisions: metas.map((meta) => ({ revision: meta.rrev, time: meta.time })),
+      revisions: metas.map((meta) => ({ revision: meta[field], time: meta.time })),
     });
+  }
+
+  /** GET .../latest for either kind — the newest single revision. */
+  private async latestRevision(
+    ctx: RegistryRequestContext,
+    reference: ConanReference,
+    kind: "recipe" | "package",
+    field: "rrev" | "prev",
+    pkgScope?: { rrev: string; packageId: string },
+  ): Promise<Response> {
+    const pkg = await this.requireRecipe(ctx, reference);
+    const [latest] = await this.revisionsOfKind(ctx, pkg, kind, pkgScope);
+    if (!latest) throw Errors.notFound();
+    return conanJsonResponse({ revision: latest[field], time: latest.time });
+  }
+
+  /** GET .../revisions/:rev/files for either kind — the file map of one revision. */
+  private async revisionFiles(
+    ctx: RegistryRequestContext,
+    reference: ConanReference,
+    versionKey: string,
+    kind: "recipe" | "package",
+  ): Promise<Response> {
+    const pkg = await this.requireRecipe(ctx, reference);
+    const row = await ctx.data.versions.findLive(pkg, versionKey);
+    const meta = parseConanRevisionMeta(row?.metadata);
+    if (meta?.kind !== kind) throw Errors.notFound();
+    return conanJsonResponse(buildConanFilesResponse(meta.files));
+  }
+
+  /** GET .../revisions — list recipe revisions newest-first. */
+  async recipeRevisions(reference: ConanReference, ctx: RegistryRequestContext): Promise<Response> {
+    return this.revisionList(ctx, reference, "recipe", "rrev");
   }
 
   /** GET .../latest — the newest recipe revision. */
   async recipeLatest(reference: ConanReference, ctx: RegistryRequestContext): Promise<Response> {
-    const pkg = await this.findRecipe(ctx, reference);
-    if (!pkg) throw Errors.notFound();
-    const [latest] = await this.revisionsOfKind(ctx, pkg, "recipe");
-    if (!latest) throw Errors.notFound();
-    return conanJsonResponse({ revision: latest.rrev, time: latest.time });
+    return this.latestRevision(ctx, reference, "recipe", "rrev");
   }
 
   /** GET .../revisions/:rrev/files — the file map of a recipe revision. */
@@ -144,12 +180,7 @@ class ConanAdapterState {
     rrev: string,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const pkg = await this.findRecipe(ctx, reference);
-    if (!pkg) throw Errors.notFound();
-    const row = await ctx.data.versions.findLive(pkg, recipeVersionKey(rrev));
-    const meta = parseConanRevisionMeta(row?.metadata);
-    if (meta?.kind !== "recipe") throw Errors.notFound();
-    return conanJsonResponse(buildConanFilesResponse(meta.files));
+    return this.revisionFiles(ctx, reference, recipeVersionKey(rrev), "recipe");
   }
 
   /** GET .../packages/:pkgid/revisions — package-binary revisions newest-first. */
@@ -159,13 +190,7 @@ class ConanAdapterState {
     pkgid: string,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const pkg = await this.findRecipe(ctx, reference);
-    if (!pkg) throw Errors.notFound();
-    const metas = await this.revisionsOfKind(ctx, pkg, "package", { rrev, packageId: pkgid });
-    if (metas.length === 0) throw Errors.notFound();
-    return conanJsonResponse({
-      revisions: metas.map((meta) => ({ revision: meta.prev, time: meta.time })),
-    });
+    return this.revisionList(ctx, reference, "package", "prev", { rrev, packageId: pkgid });
   }
 
   /** GET .../packages/:pkgid/latest — the newest package-binary revision. */
@@ -175,11 +200,7 @@ class ConanAdapterState {
     pkgid: string,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const pkg = await this.findRecipe(ctx, reference);
-    if (!pkg) throw Errors.notFound();
-    const [latest] = await this.revisionsOfKind(ctx, pkg, "package", { rrev, packageId: pkgid });
-    if (!latest) throw Errors.notFound();
-    return conanJsonResponse({ revision: latest.prev, time: latest.time });
+    return this.latestRevision(ctx, reference, "package", "prev", { rrev, packageId: pkgid });
   }
 
   /** GET .../packages/:pkgid/revisions/:prev/files — package-binary file map. */
@@ -190,12 +211,7 @@ class ConanAdapterState {
     prev: string,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const pkg = await this.findRecipe(ctx, reference);
-    if (!pkg) throw Errors.notFound();
-    const row = await ctx.data.versions.findLive(pkg, packageVersionKey(rrev, pkgid, prev));
-    const meta = parseConanRevisionMeta(row?.metadata);
-    if (meta?.kind !== "package") throw Errors.notFound();
-    return conanJsonResponse(buildConanFilesResponse(meta.files));
+    return this.revisionFiles(ctx, reference, packageVersionKey(rrev, pkgid, prev), "package");
   }
 
   /** GET .../files/:filename — serve a stored recipe or package file blob. */
@@ -204,8 +220,7 @@ class ConanAdapterState {
     _req: Request,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const pkg = await this.findRecipe(ctx, target.reference);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await this.requireRecipe(ctx, target.reference);
     const version = versionKeyForTarget(target);
     const row = await ctx.data.versions.findLive(pkg, version);
     const meta = parseConanRevisionMeta(row?.metadata);
@@ -261,8 +276,7 @@ class ConanAdapterState {
     rrevRaw: string | undefined,
     ctx: RegistryRequestContext,
   ): Promise<Response> {
-    const pkg = await this.findRecipe(ctx, reference);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await this.requireRecipe(ctx, reference);
     let rrev: string;
     if (rrevRaw === undefined) {
       const [latest] = await this.revisionsOfKind(ctx, pkg, "recipe");

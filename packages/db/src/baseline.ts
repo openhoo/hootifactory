@@ -29,9 +29,7 @@ export async function baselineMigrations(): Promise<void> {
   const untilRaw = untilFlag === -1 ? undefined : process.argv[untilFlag + 1];
   const boundaryIdx = untilFlag === -1 ? 0 : Number.parseInt(untilRaw ?? "", 10);
   const boundaryValid =
-    Number.isInteger(boundaryIdx) &&
-    boundaryIdx >= 0 &&
-    boundaryIdx < migrations.length;
+    Number.isInteger(boundaryIdx) && boundaryIdx >= 0 && boundaryIdx < migrations.length;
   if (!boundaryValid) {
     console.error(
       `[db] Pass --until <journal idx> of the last pre-squash migration ` +

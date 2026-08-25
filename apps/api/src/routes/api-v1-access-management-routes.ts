@@ -49,8 +49,10 @@ import {
   V1UserResponseSchema,
 } from "@hootifactory/contracts";
 import { isUniqueViolation } from "@hootifactory/core";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
+import { auditSuccess } from "../lib/audit-success";
 import type { AppEnv } from "../types";
+import { wireTimestamp } from "./api-v1-dto";
 import {
   dataResponse,
   doc,
@@ -65,7 +67,6 @@ import {
 } from "./api-v1-helpers";
 import { enqueueEmail, publicUrl } from "./auth-helpers";
 import { createPasswordResetEmail } from "./auth-password-reset";
-import { AUDIT_RESULT, audit } from "./http";
 
 function userDto(user: Awaited<ReturnType<typeof getUserById>> & {}) {
   return {
@@ -75,8 +76,8 @@ function userDto(user: Awaited<ReturnType<typeof getUserById>> & {}) {
     displayName: user.displayName,
     isSystem: user.isSystem,
     isActive: user.isActive,
-    createdAt: user.createdAt instanceof Date ? user.createdAt.toISOString() : user.createdAt,
-    updatedAt: user.updatedAt instanceof Date ? user.updatedAt.toISOString() : user.updatedAt,
+    createdAt: wireTimestamp(user.createdAt),
+    updatedAt: wireTimestamp(user.updatedAt),
   };
 }
 
@@ -89,8 +90,8 @@ function groupDto(group: Awaited<ReturnType<typeof getGroupById>> & {}) {
     description: group.description,
     managedBy: group.managedBy,
     externalKey: group.externalKey,
-    createdAt: group.createdAt instanceof Date ? group.createdAt.toISOString() : group.createdAt,
-    updatedAt: group.updatedAt instanceof Date ? group.updatedAt.toISOString() : group.updatedAt,
+    createdAt: wireTimestamp(group.createdAt),
+    updatedAt: wireTimestamp(group.updatedAt),
   };
 }
 
@@ -104,6 +105,16 @@ function grantDto(grant: Awaited<ReturnType<typeof grantsForGroup>>[number]) {
     tokenTarget: grant.tokenTarget ?? undefined,
     tokenId: grant.targetTokenId ?? undefined,
   };
+}
+
+function pageResponse<T, R>(
+  c: Context<AppEnv>,
+  pagination: { limit: number; offset: number },
+  rows: T[],
+  map: (row: T) => R,
+): Response {
+  const page = rows.slice(pagination.offset, pagination.offset + pagination.limit);
+  return listResponse(c, page.map(map), { ...pagination, total: rows.length });
 }
 
 export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
@@ -172,12 +183,10 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       if (!body.ok) return body.response;
       try {
         const created = await createAdminUser(body.data);
-        audit(c, {
+        auditSuccess(c, {
           action: "user.create",
-          result: AUDIT_RESULT.success,
           resourceType: "user",
           resourceId: created.user.id,
-          principal: c.get("principal"),
         });
         return dataResponse(
           c,
@@ -213,12 +222,10 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       if (!body.ok) return body.response;
       const user = await updateUserProfile(params.data.userId, body.data);
       if (!user) return errorResponse(c, 404, "NOT_FOUND", "user not found");
-      audit(c, {
+      auditSuccess(c, {
         action: "user.update",
-        result: AUDIT_RESULT.success,
         resourceType: "user",
         resourceId: user.id,
-        principal: c.get("principal"),
       });
       return dataResponse(c, userDto(user));
     },
@@ -249,12 +256,10 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       }
       const user = await setUserActive(params.data.userId, body.data.active);
       if (!user) return errorResponse(c, 404, "NOT_FOUND", "user not found");
-      audit(c, {
+      auditSuccess(c, {
         action: body.data.active ? "user.reactivate" : "user.deactivate",
-        result: AUDIT_RESULT.success,
         resourceType: "user",
         resourceId: user.id,
-        principal: c.get("principal"),
       });
       return dataResponse(c, userDto(user));
     },
@@ -285,12 +290,10 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       if (!user) return errorResponse(c, 404, "NOT_FOUND", "user not found");
       if (body.data.mode === "temporary") {
         const temporaryPassword = await setTemporaryPassword(user.id);
-        audit(c, {
+        auditSuccess(c, {
           action: "user.password_reset_temporary",
-          result: AUDIT_RESULT.success,
           resourceType: "user",
           resourceId: user.id,
-          principal: c.get("principal"),
         });
         return dataResponse(c, { ok: true, temporaryPassword });
       }
@@ -304,12 +307,10 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
         publicUrl,
       });
       await enqueueEmail(job);
-      audit(c, {
+      auditSuccess(c, {
         action: "user.password_reset_email",
-        result: AUDIT_RESULT.success,
         resourceType: "user",
         resourceId: user.id,
-        principal: c.get("principal"),
       });
       return dataResponse(c, { ok: true, temporaryPassword: null });
     },
@@ -336,15 +337,7 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       const pagination = validatePagination(c);
       if (!pagination.ok) return pagination.response;
       const rows = await listOrgMembers(params.data.orgId);
-      const page = rows.slice(
-        pagination.data.offset,
-        pagination.data.offset + pagination.data.limit,
-      );
-      return listResponse(
-        c,
-        page.map((row) => userDto(row.user)),
-        { ...pagination.data, total: rows.length },
-      );
+      return pageResponse(c, pagination.data, rows, (row) => userDto(row.user));
     },
   );
 
@@ -371,13 +364,11 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       const user = await getUserById(body.data.userId);
       if (!user) return errorResponse(c, 404, "NOT_FOUND", "user not found");
       await addOrgMember(params.data.orgId, body.data.userId);
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "org.member.add",
-        result: AUDIT_RESULT.success,
         resourceType: "org",
         resourceId: params.data.orgId,
-        principal: c.get("principal"),
         detail: { userId: body.data.userId },
       });
       return dataResponse(c, { ok: true });
@@ -402,13 +393,11 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       });
       if (denied) return denied;
       await removeOrgMember(params.data.orgId, params.data.userId);
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "org.member.remove",
-        result: AUDIT_RESULT.success,
         resourceType: "org",
         resourceId: params.data.orgId,
-        principal: c.get("principal"),
         detail: { userId: params.data.userId },
       });
       return dataResponse(c, { ok: true });
@@ -436,11 +425,7 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       const pagination = validatePagination(c);
       if (!pagination.ok) return pagination.response;
       const rows = await listGroups(params.data.orgId);
-      const page = rows.slice(
-        pagination.data.offset,
-        pagination.data.offset + pagination.data.limit,
-      );
-      return listResponse(c, page.map(groupDto), { ...pagination.data, total: rows.length });
+      return pageResponse(c, pagination.data, rows, groupDto);
     },
   );
 
@@ -465,13 +450,11 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       const body = await validateJsonV1(c, V1CreateGroupRequestSchema, "invalid group request");
       if (!body.ok) return body.response;
       const group = await createGroup({ orgId: params.data.orgId, ...body.data });
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "group.create",
-        result: AUDIT_RESULT.success,
         resourceType: "group",
         resourceId: group.id,
-        principal: c.get("principal"),
       });
       return dataResponse(c, groupDto(group), 201);
     },
@@ -504,13 +487,11 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       if (!body.ok) return body.response;
       const group = await updateGroup(params.data.orgId, params.data.groupId, body.data);
       if (!group) return errorResponse(c, 404, "NOT_FOUND", "group not found");
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "group.update",
-        result: AUDIT_RESULT.success,
         resourceType: "group",
         resourceId: group.id,
-        principal: c.get("principal"),
       });
       return dataResponse(c, groupDto(group));
     },
@@ -540,13 +521,11 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       if (denied) return denied;
       const deleted = await deleteGroup(params.data.orgId, params.data.groupId);
       if (!deleted) return errorResponse(c, 404, "NOT_FOUND", "group not found");
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "group.delete",
-        result: AUDIT_RESULT.success,
         resourceType: "group",
         resourceId: params.data.groupId,
-        principal: c.get("principal"),
       });
       return dataResponse(c, { ok: true });
     },
@@ -580,15 +559,7 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       const group = await getGroupInOrg(params.data.orgId, params.data.groupId);
       if (!group) return errorResponse(c, 404, "NOT_FOUND", "group not found");
       const rows = await listGroupMembers(params.data.orgId, params.data.groupId);
-      const page = rows.slice(
-        pagination.data.offset,
-        pagination.data.offset + pagination.data.limit,
-      );
-      return listResponse(
-        c,
-        page.map((row) => userDto(row.user)),
-        { ...pagination.data, total: rows.length },
-      );
+      return pageResponse(c, pagination.data, rows, (row) => userDto(row.user));
     },
   );
 
@@ -636,13 +607,11 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
         }
         return errorResponse(c, 403, "FORBIDDEN", result.error);
       }
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "group.member.add",
-        result: AUDIT_RESULT.success,
         resourceType: "group",
         resourceId: params.data.groupId,
-        principal: c.get("principal"),
         detail: { userId: body.data.userId },
       });
       return dataResponse(c, { ok: true });
@@ -674,13 +643,11 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       const group = await getGroupInOrg(params.data.orgId, params.data.groupId);
       if (!group) return errorResponse(c, 404, "NOT_FOUND", "group not found");
       await removeGroupMember(params.data.orgId, params.data.groupId, params.data.userId);
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "group.member.remove",
-        result: AUDIT_RESULT.success,
         resourceType: "group",
         resourceId: params.data.groupId,
-        principal: c.get("principal"),
         detail: { userId: params.data.userId },
       });
       return dataResponse(c, { ok: true });
@@ -718,15 +685,7 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
       const group = await getGroupInOrg(params.data.orgId, params.data.groupId);
       if (!group) return errorResponse(c, 404, "NOT_FOUND", "group not found");
       const grants = await grantsForGroup(params.data.orgId, params.data.groupId);
-      const page = grants.slice(
-        pagination.data.offset,
-        pagination.data.offset + pagination.data.limit,
-      );
-      return listResponse(c, page.map(grantDto), {
-        limit: pagination.data.limit,
-        offset: pagination.data.offset,
-        total: grants.length,
-      });
+      return pageResponse(c, pagination.data, grants, grantDto);
     },
   );
 
@@ -772,13 +731,11 @@ export function registerApiV1AccessManagementRoutes(apiV1Router: Hono<AppEnv>) {
           return errorResponse(c, 404, "NOT_FOUND", result.error);
         return errorResponse(c, 403, "FORBIDDEN", result.error);
       }
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "group.permission.replace",
-        result: AUDIT_RESULT.success,
         resourceType: "group",
         resourceId: params.data.groupId,
-        principal: c.get("principal"),
       });
       return dataResponse(c, { ok: true });
     },

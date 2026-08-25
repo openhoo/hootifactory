@@ -8,6 +8,33 @@ function hmacHex(secret: string, body: string): string {
   return h.digest("hex");
 }
 
+export function signHmacPayload(payload: object, secret: string): string {
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${body}.${hmacHex(secret, body)}`;
+}
+
+/**
+ * Shared HMAC-signed-payload verifier for base64url(JSON).hexHMAC cookie
+ * values: split/guard, timing-safe signature check, strict schema parse, and
+ * expiry rejection (`expiresAt < now`). Returns null on any failure.
+ */
+export function verifyHmacPayload<T extends { expiresAt: number }>(
+  value: string | undefined,
+  secret: string,
+  schema: z.ZodType<T>,
+  now = Date.now(),
+): T | null {
+  const [body, sig, extra] = value?.split(".") ?? [];
+  if (!body || !sig || extra !== undefined) return null;
+  const expected = hmacHex(secret, body);
+  if (sig.length !== expected.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+    return null;
+  }
+  const payload = parseJsonWithSchema(schema, Buffer.from(body, "base64url").toString("utf8"));
+  if (!payload || payload.expiresAt < now) return null;
+  return payload;
+}
+
 export function safeOidcReturnTo(value: string | null | undefined): string {
   if (!value) return "/";
   if (!value.startsWith("/") || value.startsWith("//")) return "/";
@@ -33,8 +60,7 @@ const SignedOidcStateSchema = z.strictObject({
 });
 
 export function signOidcState(payload: SignedOidcState, secret: string): string {
-  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
-  return `${body}.${hmacHex(secret, body)}`;
+  return signHmacPayload(payload, secret);
 }
 
 export function verifyOidcState(
@@ -42,16 +68,5 @@ export function verifyOidcState(
   secret: string,
   now = Date.now(),
 ): SignedOidcState | null {
-  const [body, sig, extra] = value?.split(".") ?? [];
-  if (!body || !sig || extra !== undefined) return null;
-  const expected = hmacHex(secret, body);
-  if (sig.length !== expected.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
-    return null;
-  }
-  const state = parseJsonWithSchema(
-    SignedOidcStateSchema,
-    Buffer.from(body, "base64url").toString("utf8"),
-  );
-  if (!state || state.expiresAt < now) return null;
-  return state;
+  return verifyHmacPayload(value, secret, SignedOidcStateSchema, now);
 }

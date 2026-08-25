@@ -58,7 +58,10 @@ class PypiAdapterState {
     return textResponseWithEtag(req, entry.body, this.simpleRootHeaders(req, variant), entry.etag);
   }
 
-  simpleRootHeaders(req: Request, variant: SimpleRootVariant): Record<"content-type" | "vary", string> {
+  simpleRootHeaders(
+    req: Request,
+    variant: SimpleRootVariant,
+  ): Record<"content-type" | "vary", string> {
     return {
       "content-type":
         variant === "json"

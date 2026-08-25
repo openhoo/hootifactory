@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { RegistryPackageRow } from "@hootifactory/registry";
+import type { RegistryPackageRow, RegistryPackageVersionRow } from "@hootifactory/registry";
 import { createTestRegistryContext } from "@hootifactory/registry/testing";
 import { handleCondaProxyIngest } from "./conda-proxy";
 
@@ -287,5 +287,234 @@ describe("Conda proxy ingest", () => {
     expect(await handleCondaProxyIngest("linux-64", "https://conda.anaconda.org/x", ctx)).toBe(
       false,
     );
+  });
+
+  test("skips stored versions with two set-based lookups instead of per-entry queries", async () => {
+    const ctx = createTestRegistryContext();
+    let listCalls = 0;
+    let listLiveCalls = 0;
+    let existsCalls = 0;
+    const mirrored: string[] = [];
+    const stored = pkgRow("numpy");
+    ctx.data.packages.list = async () => {
+      listCalls += 1;
+      return [stored];
+    };
+    ctx.data.versions.listLiveForPackages = async (pkgs) => {
+      listLiveCalls += 1;
+      expect(pkgs).toEqual([stored]);
+      return new Map([
+        [
+          stored.id,
+          [
+            { id: "ver_1", packageId: stored.id, version: "1.20.0-py36_0-tarbz2" },
+            { id: "ver_2", packageId: stored.id, version: "1.21.0-py39_0-conda" },
+          ] as unknown as RegistryPackageVersionRow[],
+        ],
+      ]);
+    };
+    ctx.data.versions.exists = async () => {
+      existsCalls += 1;
+      return false;
+    };
+    ctx.data.packages.findOrCreate = async ({ name }) => pkgRow(name);
+    ctx.data.versions.upsertWithBlobRef = async (input) => {
+      mirrored.push(input.version);
+      return {
+        stored: {
+          digest: `sha256:${PACKAGE_SHA256}`,
+          size: input.sizeBytes,
+          deduped: false,
+          refCreated: true,
+          blobRefId: "ref_1",
+        },
+        versionId: "ver_new",
+      };
+    };
+
+    // Two already-mirrored versions across both repodata sections plus one
+    // genuinely new entry: only the missing entry may reach the database
+    // again, in document order.
+    mockUpstream(
+      {
+        info: { subdir: "linux-64" },
+        packages: {
+          "numpy-1.20.0-py36_0.tar.bz2": {
+            name: "numpy",
+            version: "1.20.0",
+            build: "py36_0",
+            sha256: PACKAGE_SHA256,
+            md5: PACKAGE_MD5,
+            size: PACKAGE_BYTES.length,
+          },
+          "numpy-1.21.0-py39_0.conda": {
+            name: "numpy",
+            version: "1.21.0",
+            build: "py39_0",
+            sha256: PACKAGE_SHA256,
+            md5: PACKAGE_MD5,
+            size: PACKAGE_BYTES.length,
+          },
+        },
+        "packages.conda": {
+          "numpy-1.23.0-py311_0.conda": {
+            name: "numpy",
+            version: "1.23.0",
+            build: "py311_0",
+            sha256: PACKAGE_SHA256,
+            md5: PACKAGE_MD5,
+            size: PACKAGE_BYTES.length,
+          },
+        },
+      },
+      PACKAGE_BYTES,
+    );
+
+    const ok = await handleCondaProxyIngest(
+      "linux-64",
+      "https://conda.anaconda.org/conda-forge",
+      ctx,
+    );
+    expect(ok).toBe(true);
+    expect(listCalls).toBe(1);
+    expect(listLiveCalls).toBe(1);
+    expect(existsCalls).toBe(1);
+    expect(mirrored).toEqual(["1.23.0-py311_0-conda"]);
+  });
+
+  test("performs zero per-entry existence queries on a fully-mirrored channel", async () => {
+    const ctx = createTestRegistryContext();
+    let existsCalls = 0;
+    let upserts = 0;
+    const stored = pkgRow("numpy");
+    ctx.data.packages.list = async () => [stored];
+    ctx.data.versions.listLiveForPackages = async () =>
+      new Map([
+        [
+          stored.id,
+          [
+            { id: "ver_1", packageId: stored.id, version: "1.20.0-py36_0-tarbz2" },
+            { id: "ver_2", packageId: stored.id, version: "1.21.0-py39_0-conda" },
+            { id: "ver_3", packageId: stored.id, version: "1.23.0-py311_0-conda" },
+          ] as unknown as RegistryPackageVersionRow[],
+        ],
+      ]);
+    ctx.data.versions.exists = async () => {
+      existsCalls += 1;
+      return true;
+    };
+    ctx.data.versions.upsertWithBlobRef = async () => {
+      upserts += 1;
+      return {
+        stored: {
+          digest: `sha256:${PACKAGE_SHA256}`,
+          size: 0,
+          deduped: false,
+          refCreated: true,
+          blobRefId: "ref_1",
+        },
+        versionId: "ver_new",
+      };
+    };
+
+    mockUpstream(
+      {
+        info: { subdir: "linux-64" },
+        packages: {
+          "numpy-1.20.0-py36_0.tar.bz2": {
+            name: "numpy",
+            version: "1.20.0",
+            build: "py36_0",
+            sha256: PACKAGE_SHA256,
+            md5: PACKAGE_MD5,
+            size: PACKAGE_BYTES.length,
+          },
+          "numpy-1.21.0-py39_0.conda": {
+            name: "numpy",
+            version: "1.21.0",
+            build: "py39_0",
+            sha256: PACKAGE_SHA256,
+            md5: PACKAGE_MD5,
+            size: PACKAGE_BYTES.length,
+          },
+        },
+        "packages.conda": {
+          "numpy-1.23.0-py311_0.conda": {
+            name: "numpy",
+            version: "1.23.0",
+            build: "py311_0",
+            sha256: PACKAGE_SHA256,
+            md5: PACKAGE_MD5,
+            size: PACKAGE_BYTES.length,
+          },
+        },
+      },
+      PACKAGE_BYTES,
+    );
+
+    const ok = await handleCondaProxyIngest(
+      "linux-64",
+      "https://conda.anaconda.org/conda-forge",
+      ctx,
+    );
+    expect(ok).toBe(true);
+    expect(existsCalls).toBe(0);
+    expect(upserts).toBe(0);
+  });
+
+  test("keeps soft-deleted versions skipped instead of re-mirroring them", async () => {
+    const ctx = createTestRegistryContext();
+    let existsCalls = 0;
+    let upserted = false;
+    const stored = pkgRow("numpy");
+    ctx.data.packages.list = async () => [stored];
+    // The version was soft-deleted locally, so the live-only batch no longer
+    // reports it; the per-version predicate used by mirroring does match it.
+    ctx.data.versions.listLiveForPackages = async () => new Map([[stored.id, []]]);
+    ctx.data.versions.exists = async (_pkg, version) => {
+      existsCalls += 1;
+      expect(version).toBe("1.21.0-py39_0-conda");
+      return true;
+    };
+    ctx.data.versions.upsertWithBlobRef = async () => {
+      upserted = true;
+      return {
+        stored: {
+          digest: `sha256:${PACKAGE_SHA256}`,
+          size: 0,
+          deduped: false,
+          refCreated: true,
+          blobRefId: "ref_1",
+        },
+        versionId: "ver_1",
+      };
+    };
+
+    mockUpstream(
+      {
+        info: { subdir: "linux-64" },
+        packages: {},
+        "packages.conda": {
+          "numpy-1.21.0-py39_0.conda": {
+            name: "numpy",
+            version: "1.21.0",
+            build: "py39_0",
+            sha256: PACKAGE_SHA256,
+            md5: PACKAGE_MD5,
+            size: PACKAGE_BYTES.length,
+          },
+        },
+      },
+      PACKAGE_BYTES,
+    );
+
+    const ok = await handleCondaProxyIngest(
+      "linux-64",
+      "https://conda.anaconda.org/conda-forge",
+      ctx,
+    );
+    expect(ok).toBe(true);
+    expect(existsCalls).toBe(1);
+    expect(upserted).toBe(false);
   });
 });

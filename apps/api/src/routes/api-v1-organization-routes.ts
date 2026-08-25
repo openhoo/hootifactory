@@ -16,6 +16,7 @@ import {
 import { isUniqueViolation } from "@hootifactory/core";
 import { createRepositoryForPrincipal } from "@hootifactory/registry-platform/repositories";
 import type { Hono } from "hono";
+import { auditSuccess } from "../lib/audit-success";
 import type { AppEnv } from "../types";
 import { repositoryDto } from "./api-v1-dto";
 import {
@@ -32,7 +33,6 @@ import {
   validatePagination,
   validateV1,
 } from "./api-v1-helpers";
-import { AUDIT_RESULT, audit } from "./http";
 
 export function registerApiV1OrganizationRoutes(apiV1Router: Hono<AppEnv>) {
   apiV1Router.get(
@@ -114,13 +114,11 @@ export function registerApiV1OrganizationRoutes(apiV1Router: Hono<AppEnv>) {
           description: body.description,
           ownerUserId: user.principal.userId,
         });
-        audit(c, {
+        auditSuccess(c, {
           orgId: org.id,
           action: "org.create",
-          result: AUDIT_RESULT.success,
           resourceType: "org",
           resourceId: org.id,
-          principal: user.principal,
           detail: { slug: org.slug },
         });
         return dataResponse(c, org, 201);
@@ -223,13 +221,11 @@ export function registerApiV1OrganizationRoutes(apiV1Router: Hono<AppEnv>) {
         return errorResponse(c, created.status, created.code, created.error);
       }
       const { repo } = created;
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "repository.create",
-        result: AUDIT_RESULT.success,
         resourceType: "repository",
         resourceId: repo.id,
-        principal: c.get("principal"),
         detail: { name: repo.name, moduleId: repo.moduleId, kind: repo.kind },
       });
       return dataResponse(c, repositoryDto(repo), 201);

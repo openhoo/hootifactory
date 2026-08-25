@@ -55,6 +55,11 @@ export async function handleAptUpload(input: {
   }
 
   let stored: RegistryStoredBlob | undefined;
+  // Once the version row has committed it references the blob digest, so the
+  // CAS ref must survive later failures (e.g. a failing assets.upsert);
+  // releasing it then would leave a servable version pointing at a
+  // GC-eligible blob. Only pre-commit failures compensate.
+  let versionCommitted = false;
   try {
     stored = await ctx.data.content.storeBlobWithRef({
       data: bytes,
@@ -75,6 +80,7 @@ export async function handleAptUpload(input: {
       },
       sizeBytes: bytes.byteLength,
     });
+    versionCommitted = true;
     await ctx.data.assets.upsert({
       digest: stored.digest,
       blobRefId: stored.blobRefId,
@@ -104,8 +110,10 @@ export async function handleAptUpload(input: {
     });
   } catch (err) {
     // Compensate the just-created blob ref so a failed upload cannot leak its
-    // CAS object and storage charge (mirrors handlePypiUpload).
-    if (stored?.refCreated) {
+    // CAS object and storage charge — but only while the write is still
+    // pre-commit; once the version row landed, the ref must stay (mirrors
+    // handlePypiUpload's `if (!added.ok)` guard).
+    if (stored?.refCreated && !versionCommitted) {
       await ctx.data.content
         .releaseBlobRef({ digest: stored.digest, kind: APT_DEB_KIND, scope: poolPath })
         .catch(() => {});

@@ -8,6 +8,7 @@ import {
   type RegistryRequestContext,
   registryAdapter,
   serveRegistryBlob,
+  storedVersionRows,
 } from "@hootifactory/registry";
 import {
   buildChefCookbook,
@@ -55,12 +56,11 @@ class ChefAdapterState {
     pkg: RegistryPackageHandle,
     ctx: RegistryRequestContext,
   ): Promise<ChefStoredVersion[]> {
+    // Chef keeps unlisted rows (no OData listing concept) and sorts at call sites.
     const rows = await ctx.data.versions.listLive(pkg, { orderByCreated: "desc" });
-    return rows.flatMap((row) => {
-      const metadata = parseChefVersionMeta(row.metadata);
-      if (!metadata) return [];
-      return [{ version: row.version, metadata, sizeBytes: row.sizeBytes }];
-    });
+    return storedVersionRows(rows, parseChefVersionMeta, { includeUnlisted: true }).map(
+      ({ version, metadata, sizeBytes }) => ({ version, metadata, sizeBytes }),
+    );
   }
 
   /** `GET /universe` — the dependency-resolution document over all live cookbooks. */

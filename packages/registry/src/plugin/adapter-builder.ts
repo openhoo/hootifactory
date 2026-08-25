@@ -214,6 +214,22 @@ export interface RegistryAdapterStateDsl<State> {
   proxyIngest(methodName: RegistryAdapterStateMethodName<State>): RegistryAdapterStateDsl<State>;
 }
 
+const PERMISSION_DSL_PASSTHROUGH_METHODS = [
+  "read",
+  "write",
+  "delete",
+  "route",
+  "package",
+  "artifact",
+  "readWrite",
+  "packageParam",
+  "artifactParam",
+  "packageRule",
+  "artifactRule",
+] as const;
+
+type RegistryPermissionPassthroughMethod = (typeof PERMISSION_DSL_PASSTHROUGH_METHODS)[number];
+
 function createPermissionDsl(
   setDefault?: (resolver: RegistryAdapterDefaultPermission<any>) => void,
 ): RegistryAdapterPermissionDsl {
@@ -221,51 +237,15 @@ function createPermissionDsl(
   const markUsed = () => {
     used = true;
   };
+  const forwarders: Record<string, unknown> = {};
+  for (const method of PERMISSION_DSL_PASSTHROUGH_METHODS) {
+    forwarders[method] = (...args: unknown[]) => {
+      markUsed();
+      return (registryPermissions[method] as (...forwarded: unknown[]) => unknown)(...args);
+    };
+  }
   const dsl: TrackedRegistryAdapterPermissionDsl = {
-    read: (...args) => {
-      markUsed();
-      return registryPermissions.read(...args);
-    },
-    write: (...args) => {
-      markUsed();
-      return registryPermissions.write(...args);
-    },
-    delete: (...args) => {
-      markUsed();
-      return registryPermissions.delete(...args);
-    },
-    route: (...args) => {
-      markUsed();
-      return registryPermissions.route(...args);
-    },
-    package: (...args) => {
-      markUsed();
-      return registryPermissions.package(...args);
-    },
-    artifact: (...args) => {
-      markUsed();
-      return registryPermissions.artifact(...args);
-    },
-    readWrite: (input) => {
-      markUsed();
-      return registryPermissions.readWrite(input);
-    },
-    packageParam: (...args) => {
-      markUsed();
-      return registryPermissions.packageParam(...args);
-    },
-    artifactParam: (...args) => {
-      markUsed();
-      return registryPermissions.artifactParam(...args);
-    },
-    packageRule: (options) => {
-      markUsed();
-      return registryPermissions.packageRule(options);
-    },
-    artifactRule: (options) => {
-      markUsed();
-      return registryPermissions.artifactRule(options);
-    },
+    ...(forwarders as Pick<RegistryAdapterPermissionDsl, RegistryPermissionPassthroughMethod>),
     byParams: (rules) => {
       markUsed();
       const resolver = registryPermissions.byParams(rules);
@@ -571,7 +551,7 @@ export interface RegistryAdapterRouteDsl<State = undefined> {
     pattern: Pattern,
     handlerId: string,
     handler: RegistryAdapterRouteHandler<RegistryRouteParams<Pattern>, State>,
-    options?: RegistryRouteOptions<RegistryRouteParams<Pattern>>,
+    options?: RegistryAdapterRouteOptions<RegistryRouteParams<Pattern>, State>,
   ): RegistryAdapterRouteSpec<RegistryRouteParams<Pattern>, State>;
   group(
     prefix: string,
@@ -705,60 +685,106 @@ export interface RegistryPluginModuleInput {
   capabilities?: Partial<RegistryCapabilities> | readonly RegistryCapabilityFlag[];
 }
 
+type ModuleOptionSetterCollector = "value" | "rest" | "defaultTrue";
+
+/**
+ * Names shared verbatim by `RegistryPluginModuleInput` and
+ * `RegistryAdapterModuleDsl`; `mount` (alias delegate) and `capabilities`
+ * (overloads) stay hand-written.
+ */
+type ModuleOptionNames = Exclude<
+  keyof RegistryPluginModuleInput & keyof RegistryAdapterModuleDsl,
+  "mount" | "capabilities"
+>;
+
+/**
+ * Single source of truth for the pass-through module options: the generated
+ * setters in `createAdapterModuleDsl`, the later-wins merge in
+ * `RegistryAdapterModuleConfig.module()`, and the `definitionInput()`
+ * assembly all derive from this table. `authChallenge` is config-only and
+ * therefore lives outside it.
+ */
+const MODULE_OPTION_SETTERS = {
+  displayName: "value",
+  mountSegment: "value",
+  repositoryNamePolicy: "value",
+  acceptsRegistryBearerToken: "defaultTrue",
+  apiKeyHeaders: "rest",
+  errorResponseKind: "value",
+  compressible: "value",
+  compressibleHandlers: "rest",
+  compressibleContentTypes: "rest",
+  scan: "value",
+  usageSnippets: "value",
+  appRoutes: "value",
+} as const satisfies Record<ModuleOptionNames, ModuleOptionSetterCollector>;
+
+type ModuleOptionKey = keyof typeof MODULE_OPTION_SETTERS;
+
+/** Nested alias read before the flat option during the merge (later value wins). */
+const MODULE_OPTION_ALIAS_PATHS: Partial<
+  Record<ModuleOptionKey, { container: "compressible"; field: "handlers" | "contentTypes" }>
+> = {
+  compressibleHandlers: { container: "compressible", field: "handlers" },
+  compressibleContentTypes: { container: "compressible", field: "contentTypes" },
+};
+
+/** Stored pass-through module options, keyed like `RegistryPluginModuleInput`. */
+type RegistryAdapterModuleOptions = {
+  [K in Exclude<keyof RegistryPluginModuleInput, "capabilities">]?: RegistryPluginModuleInput[K];
+};
+
+function writeModuleOption<K extends ModuleOptionKey>(
+  input: RegistryPluginModuleInput,
+  key: K,
+  value: RegistryPluginModuleInput[K],
+): void {
+  input[key] = value;
+}
+
+function readIncomingModuleOption<K extends ModuleOptionKey>(
+  input: RegistryPluginModuleInput,
+  key: K,
+): RegistryPluginModuleInput[K] | undefined {
+  const aliasPath = MODULE_OPTION_ALIAS_PATHS[key];
+  if (!aliasPath) return input[key];
+  const compressed = input.compressible;
+  // Alias precedence: `compressible.<field>` wins over the flat option.
+  const viaAlias = compressed ? compressed[aliasPath.field] : undefined;
+  return (viaAlias ?? input[key]) as RegistryPluginModuleInput[K];
+}
+
+type RegistryAdapterModuleSetters = {
+  [K in keyof typeof MODULE_OPTION_SETTERS]: (typeof MODULE_OPTION_SETTERS)[K] extends "rest"
+    ? (...values: string[]) => RegistryAdapterModuleDsl
+    : (typeof MODULE_OPTION_SETTERS)[K] extends "defaultTrue"
+      ? (value?: boolean) => RegistryAdapterModuleDsl
+      : (value: RegistryPluginModuleInput[K]) => RegistryAdapterModuleDsl;
+};
+
 function createAdapterModuleDsl(input: RegistryPluginModuleInput): RegistryAdapterModuleDsl {
+  const setters = Object.fromEntries(
+    (Object.keys(MODULE_OPTION_SETTERS) as ModuleOptionKey[]).map((key) => {
+      const collector = MODULE_OPTION_SETTERS[key];
+      const set = (value: RegistryPluginModuleInput[typeof key]) => {
+        writeModuleOption(input, key, value);
+        return dsl;
+      };
+      const setter =
+        collector === "rest"
+          ? (...values: string[]) => set(values as RegistryPluginModuleInput[typeof key])
+          : collector === "defaultTrue"
+            ? (value = true) => set(value as RegistryPluginModuleInput[typeof key])
+            : set;
+      return [key, setter];
+    }),
+  ) as RegistryAdapterModuleSetters;
   const dsl: RegistryAdapterModuleDsl = {
-    displayName: (value) => {
-      input.displayName = value;
-      return dsl;
-    },
-    mountSegment: (value) => {
-      input.mountSegment = value;
-      return dsl;
-    },
+    ...setters,
     mount: (value) => dsl.mountSegment(value),
     capabilities: (first: Partial<RegistryCapabilities> | RegistryCapabilityFlag, ...rest) => {
       input.capabilities =
         typeof first === "string" ? [first, ...rest] : (first as Partial<RegistryCapabilities>);
-      return dsl;
-    },
-    repositoryNamePolicy: (policy) => {
-      input.repositoryNamePolicy = policy;
-      return dsl;
-    },
-    acceptsRegistryBearerToken: (value = true) => {
-      input.acceptsRegistryBearerToken = value;
-      return dsl;
-    },
-    apiKeyHeaders: (...headers) => {
-      input.apiKeyHeaders = headers;
-      return dsl;
-    },
-    errorResponseKind: (kind) => {
-      input.errorResponseKind = kind;
-      return dsl;
-    },
-    compressible: (value) => {
-      input.compressible = value;
-      return dsl;
-    },
-    compressibleHandlers: (...handlers) => {
-      input.compressibleHandlers = handlers;
-      return dsl;
-    },
-    compressibleContentTypes: (...contentTypes) => {
-      input.compressibleContentTypes = contentTypes;
-      return dsl;
-    },
-    scan: (provider) => {
-      input.scan = provider;
-      return dsl;
-    },
-    usageSnippets: (handler) => {
-      input.usageSnippets = handler;
-      return dsl;
-    },
-    appRoutes: (routes) => {
-      input.appRoutes = routes;
       return dsl;
     },
   };
@@ -773,39 +799,18 @@ function createAdapterModuleDsl(input: RegistryPluginModuleInput): RegistryAdapt
  * `defineRegistryPlugin` input, requiring capabilities to have been set.
  */
 class RegistryAdapterModuleConfig {
+  private readonly options: RegistryAdapterModuleOptions = {};
   private capabilitiesValue?: RegistryCapabilities;
-  private displayNameValue?: string;
-  private mountSegmentValue?: string;
-  private repositoryNamePolicyValue?: RegistryRepositoryNamePolicy;
-  private acceptsRegistryBearerTokenValue?: boolean;
-  private apiKeyHeadersValue?: Iterable<string>;
-  private errorResponseKindValue?: RegistryErrorResponseKind;
-  private compressibleHandlersValue?: Iterable<string>;
-  private compressibleContentTypesValue?: Iterable<string>;
-  private scanValue?: RegistryScanProvider;
-  private usageSnippetsValue?: (input: RegistryUsageSnippetInput) => RegistryUsageSnippet[];
-  private appRoutesValue?: RegistryAppRoute[];
   private authChallengeValue?: RegistryPlugin["authChallenge"];
 
   constructor(private readonly idValue: RegistryPlugin["id"]) {}
 
   module(input: RegistryPluginModuleInput): void {
-    this.displayNameValue = input.displayName ?? this.displayNameValue;
-    this.mountSegmentValue = input.mountSegment ?? this.mountSegmentValue;
-    this.repositoryNamePolicyValue = input.repositoryNamePolicy ?? this.repositoryNamePolicyValue;
-    this.acceptsRegistryBearerTokenValue =
-      input.acceptsRegistryBearerToken ?? this.acceptsRegistryBearerTokenValue;
-    this.apiKeyHeadersValue = input.apiKeyHeaders ?? this.apiKeyHeadersValue;
-    this.errorResponseKindValue = input.errorResponseKind ?? this.errorResponseKindValue;
-    this.compressibleHandlersValue =
-      input.compressible?.handlers ?? input.compressibleHandlers ?? this.compressibleHandlersValue;
-    this.compressibleContentTypesValue =
-      input.compressible?.contentTypes ??
-      input.compressibleContentTypes ??
-      this.compressibleContentTypesValue;
-    this.scanValue = input.scan ?? this.scanValue;
-    this.usageSnippetsValue = input.usageSnippets ?? this.usageSnippetsValue;
-    this.appRoutesValue = input.appRoutes ?? this.appRoutesValue;
+    const take = <K extends ModuleOptionKey>(key: K): void => {
+      const incoming = readIncomingModuleOption(input, key);
+      if (incoming != null) this.options[key] = incoming;
+    };
+    for (const key of Object.keys(MODULE_OPTION_SETTERS) as ModuleOptionKey[]) take(key);
     if (input.capabilities) {
       this.capabilitiesValue = resolveCapabilityInput(input.capabilities);
     }
@@ -821,17 +826,7 @@ class RegistryAdapterModuleConfig {
     }
     return {
       id: this.idValue,
-      displayName: this.displayNameValue,
-      mountSegment: this.mountSegmentValue,
-      repositoryNamePolicy: this.repositoryNamePolicyValue,
-      acceptsRegistryBearerToken: this.acceptsRegistryBearerTokenValue,
-      apiKeyHeaders: this.apiKeyHeadersValue,
-      errorResponseKind: this.errorResponseKindValue,
-      compressibleHandlers: this.compressibleHandlersValue,
-      compressibleContentTypes: this.compressibleContentTypesValue,
-      scan: this.scanValue,
-      usageSnippets: this.usageSnippetsValue,
-      appRoutes: this.appRoutesValue,
+      ...this.options,
       capabilities: this.capabilitiesValue,
       routes,
       authChallenge: this.authChallengeValue,

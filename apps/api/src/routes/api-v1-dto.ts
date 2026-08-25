@@ -7,7 +7,7 @@ type RepositoryRow = ResolvedRepo;
 
 type WireTimestamp = string;
 
-function wireTimestamp(value: Date | string): WireTimestamp {
+export function wireTimestamp(value: Date | string): WireTimestamp {
   return value instanceof Date ? value.toISOString() : value;
 }
 

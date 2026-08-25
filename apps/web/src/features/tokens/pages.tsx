@@ -4,6 +4,7 @@ import { ChevronDown, KeyRound } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Code, EmptyState, Field, PageTitle, Pill, SubmitButton } from "@/components/common";
+import { QueryRetryEmptyState } from "@/components/query-boundary";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -55,7 +56,9 @@ export function TokensPage() {
     () =>
       isAdmin
         ? TOKEN_PERMISSION_OPTIONS
-        : TOKEN_PERMISSION_OPTIONS.filter((permission) => selected?.permissions.includes(permission)),
+        : TOKEN_PERMISSION_OPTIONS.filter((permission) =>
+            selected?.permissions.includes(permission),
+          ),
     [isAdmin, selected?.permissions],
   );
 
@@ -274,28 +277,25 @@ export function TokensPage() {
             {tokensP.query.isError ? (
               <TableRow className="hover:bg-transparent">
                 <TableCell colSpan={canSeeTokenOwners ? 8 : 7} className="p-0">
-                  <EmptyState
+                  <QueryRetryEmptyState
                     icon={<KeyRound className="size-5" />}
                     title="Couldn't load tokens"
-                    description="Check your connection or permissions and try again."
-                    action={
-                      <Button variant="outline" size="sm" onClick={() => tokensP.query.refetch()}>
-                        Retry
-                      </Button>
-                    }
+                    onRetry={() => tokensP.query.refetch()}
                   />
                 </TableCell>
               </TableRow>
-            ) : !tokens.length && (
-              <TableRow className="hover:bg-transparent">
-                <TableCell colSpan={canSeeTokenOwners ? 8 : 7} className="p-0">
-                  <EmptyState
-                    icon={<KeyRound className="size-5" />}
-                    title="No tokens yet"
-                    description="Create a token above to authenticate your clients."
-                  />
-                </TableCell>
-              </TableRow>
+            ) : (
+              !tokens.length && (
+                <TableRow className="hover:bg-transparent">
+                  <TableCell colSpan={canSeeTokenOwners ? 8 : 7} className="p-0">
+                    <EmptyState
+                      icon={<KeyRound className="size-5" />}
+                      title="No tokens yet"
+                      description="Create a token above to authenticate your clients."
+                    />
+                  </TableCell>
+                </TableRow>
+              )
             )}
           </TableBody>
         </Table>

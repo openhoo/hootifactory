@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { RegistryPackageRow, RegistryStoredBlob } from "@hootifactory/registry";
 import { createTestRegistryContext } from "@hootifactory/registry/testing";
-import { gemFilename, handleGemPush } from "./rubygems-publish-lifecycle";
+import { gemFilename, gemVersionKey, handleGemPush } from "./rubygems-publish-lifecycle";
 
 function gemspec(platform = "ruby"): string {
   return `--- !ruby/object:Gem::Specification
@@ -56,6 +56,14 @@ const stored: RegistryStoredBlob = {
   refCreated: true,
   blobRefId: "ref_1",
 };
+
+describe("gemVersionKey", () => {
+  test("drops the default ruby platform but keeps native platforms", () => {
+    expect(gemVersionKey("1.0.0")).toBe("1.0.0");
+    expect(gemVersionKey("1.0.0", "ruby")).toBe("1.0.0");
+    expect(gemVersionKey("1.0.0", "x86_64-linux")).toBe("1.0.0-x86_64-linux");
+  });
+});
 
 describe("handleGemPush", () => {
   test("stores the gem with compact-index metadata and a filename-scoped asset", async () => {

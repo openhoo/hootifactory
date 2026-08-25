@@ -6,16 +6,19 @@ import {
   oidcIdentityBelongsToAnotherUser,
   resolveOidcCallbackClaims,
   safeOidcReturnTo,
+  signHmacPayload,
   signOidcState,
   syncOidcUser,
+  verifyHmacPayload,
   verifyOidcState,
 } from "@hootifactory/auth";
 import { env } from "@hootifactory/config";
-import { parseJsonWithSchema, z } from "@hootifactory/core";
+import { z } from "@hootifactory/core";
 import { addSpanEvent, logger, setActiveSpanAttributes } from "@hootifactory/observability";
 import { AUTH_EMAIL_TOKEN_PURPOSE } from "@hootifactory/types";
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { escapeHtml } from "../lib/escape-html";
 import type { AppEnv } from "../types";
 import { errorMessage } from "../validation";
 import {
@@ -54,12 +57,6 @@ function oidcAuditDetail(claims: { issuer: string; subject: string }) {
   return { issuer: claims.issuer, subject: claims.subject };
 }
 
-function hmacHex(secret: string, body: string): string {
-  const h = new Bun.CryptoHasher("sha256", secret);
-  h.update(body);
-  return h.digest("hex");
-}
-
 function sha256Hex(value: string): string {
   const h = new Bun.CryptoHasher("sha256");
   h.update(value);
@@ -71,14 +68,14 @@ function randomBase64Url(byteLength = 32): string {
 }
 
 function signOidcLinkCsrf(input: { token: string; csrf: string; expiresAt: number }): string {
-  const body = Buffer.from(
-    JSON.stringify({
+  return signHmacPayload(
+    {
       tokenHash: sha256Hex(input.token),
       csrf: input.csrf,
       expiresAt: input.expiresAt,
-    }),
-  ).toString("base64url");
-  return `${body}.${hmacHex(env.SESSION_SECRET, body)}`;
+    },
+    env.SESSION_SECRET,
+  );
 }
 
 function safeEquals(a: string, b: string): boolean {
@@ -90,20 +87,9 @@ function verifyOidcLinkCsrf(
   input: { token: string; csrf: string },
   now = Date.now(),
 ): boolean {
-  const [body, sig, extra] = value?.split(".") ?? [];
-  if (!body || !sig || extra !== undefined) return false;
-  if (!safeEquals(sig, hmacHex(env.SESSION_SECRET, body))) return false;
-
-  const payload = parseJsonWithSchema(
-    OidcLinkCsrfPayloadSchema,
-    Buffer.from(body, "base64url").toString("utf8"),
-  );
+  const payload = verifyHmacPayload(value, env.SESSION_SECRET, OidcLinkCsrfPayloadSchema, now);
   if (!payload) return false;
-  return (
-    payload.expiresAt >= now &&
-    payload.tokenHash === sha256Hex(input.token) &&
-    safeEquals(payload.csrf, input.csrf)
-  );
+  return payload.tokenHash === sha256Hex(input.token) && safeEquals(payload.csrf, input.csrf);
 }
 
 function setOidcLinkCsrfCookie(c: Context<AppEnv>, token: string, csrf: string): void {
@@ -119,15 +105,6 @@ function setOidcLinkCsrfCookie(c: Context<AppEnv>, token: string, csrf: string):
 
 function deleteOidcLinkCsrfCookie(c: Context<AppEnv>): void {
   deleteCookie(c, OIDC_LINK_CSRF_COOKIE, { path: "/api/auth/oidc/link/confirm" });
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
 }
 
 function renderOidcLinkConfirmation(token: string, csrf: string): string {
@@ -220,6 +197,63 @@ async function confirmOidcLink(c: Context<AppEnv>, tokenSecret: string): Promise
   }
 }
 
+async function handleOidcLinkRequired(
+  c: Context<AppEnv>,
+  claims: Awaited<ReturnType<typeof resolveOidcCallbackClaims>>,
+  err: OidcEmailLinkRequiredError,
+  returnTo: string,
+): Promise<Response> {
+  const ip = clientIp(c);
+  if (!env.EMAIL_ENABLED) {
+    logger.warn("OIDC link confirmation required but email is disabled", {
+      userId: err.userId,
+    });
+    return c.redirect(loginRedirect("sso_link_unavailable"));
+  }
+  const throttle = await consumeOidcLinkEmailRequest(err.email, ip);
+  if (throttle.throttled) {
+    addSpanEvent("auth.oidc_link_email_rate_limited", {
+      "auth.retry_after_seconds": throttle.retryAfter,
+    });
+    logger.warn("OIDC link confirmation email rejected by throttle", {
+      userId: err.userId,
+      ip,
+      retryAfter: throttle.retryAfter,
+    });
+    audit(c, {
+      action: "auth.oidc_link_email",
+      result: AUDIT_RESULT.failure,
+      resourceType: "user",
+      resourceId: err.userId,
+      ip,
+      detail: { error: "rate_limited" },
+    });
+    c.header("retry-after", String(throttle.retryAfter));
+    return c.redirect(loginRedirect("sso_link_limited"));
+  }
+  const { job } = await createOidcLinkEmail({
+    userId: err.userId,
+    email: err.email,
+    claims,
+    returnTo,
+    ttlSeconds: env.AUTH_OIDC_LINK_TTL_SECONDS,
+    providerName: env.AUTH_OIDC_NAME,
+    publicUrl,
+  });
+  await enqueueEmail(job);
+  addSpanEvent("auth.oidc_link_email_sent");
+  logger.info("OIDC link confirmation email queued", { userId: err.userId });
+  audit(c, {
+    action: "auth.oidc_link_email",
+    result: AUDIT_RESULT.success,
+    resourceType: "user",
+    resourceId: err.userId,
+    ip,
+    detail: oidcAuditDetail(claims),
+  });
+  return c.redirect(loginNoticeRedirect("sso_link_email"));
+}
+
 export function registerOidcRoutes(router: Hono<AppEnv>): void {
   router.get("/oidc/start", async (c) => {
     const config = oidcConfig();
@@ -264,55 +298,7 @@ export function registerOidcRoutes(router: Hono<AppEnv>): void {
       return c.redirect(state.returnTo);
     } catch (err) {
       if (claims && err instanceof OidcEmailLinkRequiredError) {
-        const ip = clientIp(c);
-        if (!env.EMAIL_ENABLED) {
-          logger.warn("OIDC link confirmation required but email is disabled", {
-            userId: err.userId,
-          });
-          return c.redirect(loginRedirect("sso_link_unavailable"));
-        }
-        const throttle = await consumeOidcLinkEmailRequest(err.email, ip);
-        if (throttle.throttled) {
-          addSpanEvent("auth.oidc_link_email_rate_limited", {
-            "auth.retry_after_seconds": throttle.retryAfter,
-          });
-          logger.warn("OIDC link confirmation email rejected by throttle", {
-            userId: err.userId,
-            ip,
-            retryAfter: throttle.retryAfter,
-          });
-          audit(c, {
-            action: "auth.oidc_link_email",
-            result: AUDIT_RESULT.failure,
-            resourceType: "user",
-            resourceId: err.userId,
-            ip,
-            detail: { error: "rate_limited" },
-          });
-          c.header("retry-after", String(throttle.retryAfter));
-          return c.redirect(loginRedirect("sso_link_limited"));
-        }
-        const { job } = await createOidcLinkEmail({
-          userId: err.userId,
-          email: err.email,
-          claims,
-          returnTo: state.returnTo,
-          ttlSeconds: env.AUTH_OIDC_LINK_TTL_SECONDS,
-          providerName: env.AUTH_OIDC_NAME,
-          publicUrl,
-        });
-        await enqueueEmail(job);
-        addSpanEvent("auth.oidc_link_email_sent");
-        logger.info("OIDC link confirmation email queued", { userId: err.userId });
-        audit(c, {
-          action: "auth.oidc_link_email",
-          result: AUDIT_RESULT.success,
-          resourceType: "user",
-          resourceId: err.userId,
-          ip,
-          detail: oidcAuditDetail(claims),
-        });
-        return c.redirect(loginNoticeRedirect("sso_link_email"));
+        return handleOidcLinkRequired(c, claims, err, state.returnTo);
       }
       const message = errorMessage(err);
       addSpanEvent("auth.oidc_login_failed", { "auth.failure": message });

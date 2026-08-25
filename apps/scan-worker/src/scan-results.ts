@@ -5,8 +5,8 @@ import {
   eq,
   findings as findingsTable,
   type repositories,
-  scans,
   scanOutbox,
+  scans,
   sql,
 } from "@hootifactory/db";
 import {

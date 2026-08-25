@@ -3,8 +3,13 @@ import { db } from "@hootifactory/db";
 import { captureTelemetryContext } from "@hootifactory/observability";
 import type {
   ContentAddressableRegistryDataService,
+  RegistryAssetWriteInput,
   RegistryBlobRefInput,
+  RegistryPackageHandle,
   RegistryRequestContext,
+  RegistryStoredBlob,
+  StoreBlobStreamWithRefInput,
+  StoreBlobWithRefInput,
 } from "@hootifactory/registry";
 import { blobStore } from "@hootifactory/storage";
 import {
@@ -73,7 +78,6 @@ import {
 import {
   commitVersionOrReleaseBlob,
   createPackageVersion,
-  publisherOf,
   setDistTag,
   upsertPackageVersion,
   upsertPackageVersionWithBlobRef,
@@ -98,7 +102,7 @@ import { recordArtifactScanOutbox } from "./scan-outbox";
 async function upsertAssetWithOptionalScan(
   ctx: RegistryRequestContext,
   asset: ReturnType<typeof assetForWrite> & { digest: string },
-  scan?: { name?: string; version?: string; mediaType?: string },
+  scan?: { digest?: string; name?: string; version?: string; mediaType?: string },
 ) {
   if (!scan || !env.SCANNER_ENABLED) return upsertRegistryAsset(ctx, asset);
   return db.transaction(async (tx) => {
@@ -110,6 +114,54 @@ async function upsertAssetWithOptionalScan(
       tx,
     );
     return row;
+  });
+}
+
+async function storeAndTrackAsset<T extends StoreBlobWithRefInput | StoreBlobStreamWithRefInput>(
+  ctx: RegistryRequestContext,
+  input: T,
+  store: (input: T) => Promise<RegistryStoredBlob>,
+): Promise<RegistryStoredBlob> {
+  const stored = await store(input);
+  const asset = assetWithDefaults(ctx, input.asset, stored, {
+    role: input.kind,
+    scope: input.scope,
+    mediaType: input.mediaType,
+  });
+  if (asset) await upsertAssetWithOptionalScan(ctx, asset, input.asset?.scan);
+  return stored;
+}
+
+async function attachVersionAsset(
+  ctx: RegistryRequestContext,
+  pkg: RegistryPackageHandle,
+  version: string,
+  versionId: string,
+  assetInput: RegistryAssetWriteInput | undefined,
+  stored: RegistryStoredBlob,
+  fallback: { role?: string; scope?: string; mediaType?: string },
+  replaceRef?: { previousDigest?: string | null; kind: string; scope: string },
+): Promise<void> {
+  const asset = assetWithDefaults(ctx, assetInput, stored, fallback);
+  if (!asset) return;
+  const versionHandle = {
+    id: versionId,
+    packageId: pkg.id,
+    version,
+  };
+  if (replaceRef) {
+    await deleteReplacedAssetRef(ctx, {
+      previousDigest: replaceRef.previousDigest,
+      currentDigest: stored.digest,
+      kind: replaceRef.kind,
+      scope: replaceRef.scope,
+      asset,
+    });
+  }
+  await upsertRegistryAsset(ctx, {
+    ...asset,
+    package: pkg,
+    packageVersion: versionHandle,
   });
 }
 
@@ -162,30 +214,24 @@ export function createRegistryDataService(
           ...input,
           packageId: packageId(ctx, input.package),
         });
-        const versionHandle = {
-          id: result.versionId,
-          packageId: input.package.id,
-          version: input.version,
-        };
-        const asset = assetWithDefaults(ctx, input.blob.asset, result.stored, {
-          role: input.blob.kind,
-          scope: input.blob.scope,
-          mediaType: input.blob.mediaType,
-        });
-        if (asset) {
-          await deleteReplacedAssetRef(ctx, {
+        await attachVersionAsset(
+          ctx,
+          input.package,
+          input.version,
+          result.versionId,
+          input.blob.asset,
+          result.stored,
+          {
+            role: input.blob.kind,
+            scope: input.blob.scope,
+            mediaType: input.blob.mediaType,
+          },
+          {
             previousDigest: input.blob.previousDigest,
-            currentDigest: result.stored.digest,
             kind: input.blob.kind,
             scope: input.blob.scope,
-            asset,
-          });
-          await upsertRegistryAsset(ctx, {
-            ...asset,
-            package: input.package,
-            packageVersion: versionHandle,
-          });
-        }
+          },
+        );
         return result;
       },
       commitOrReleaseBlob: async (input) => {
@@ -194,23 +240,15 @@ export function createRegistryDataService(
           packageId: packageId(ctx, input.package),
         });
         if ("conflict" in result) return result;
-        const versionHandle = {
-          id: result.versionId,
-          packageId: input.package.id,
-          version: input.version,
-        };
-        const asset = assetWithDefaults(ctx, input.asset, input.stored, {
-          role: input.kind,
-          scope: input.scope,
-          mediaType: input.scan.mediaType,
-        });
-        if (asset) {
-          await upsertRegistryAsset(ctx, {
-            ...asset,
-            package: input.package,
-            packageVersion: versionHandle,
-          });
-        }
+        await attachVersionAsset(
+          ctx,
+          input.package,
+          input.version,
+          result.versionId,
+          input.asset,
+          input.stored,
+          { role: input.kind, scope: input.scope, mediaType: input.scan.mediaType },
+        );
         return result;
       },
       patch: (input) =>
@@ -261,26 +299,9 @@ export function createRegistryDataService(
       discardUploadedBlob: (blob) => discardUncommittedBlobPut(ctx, blob),
       blobRefExists: (input: RegistryBlobRefInput) => blobRefExists(ctx, input),
       getBlobRef: (input: RegistryBlobRefInput) => getBlobRef(ctx, input),
-      storeBlobWithRef: async (input) => {
-        const stored = await storeBlobWithRef(ctx, input);
-        const asset = assetWithDefaults(ctx, input.asset, stored, {
-          role: input.kind,
-          scope: input.scope,
-          mediaType: input.mediaType,
-        });
-        if (asset) await upsertAssetWithOptionalScan(ctx, asset, input.asset?.scan);
-        return stored;
-      },
-      storeBlobStreamWithRef: async (input) => {
-        const stored = await storeBlobStreamWithRef(ctx, input);
-        const asset = assetWithDefaults(ctx, input.asset, stored, {
-          role: input.kind,
-          scope: input.scope,
-          mediaType: input.mediaType,
-        });
-        if (asset) await upsertAssetWithOptionalScan(ctx, asset, input.asset?.scan);
-        return stored;
-      },
+      storeBlobWithRef: (input) => storeAndTrackAsset(ctx, input, (i) => storeBlobWithRef(ctx, i)),
+      storeBlobStreamWithRef: (input) =>
+        storeAndTrackAsset(ctx, input, (i) => storeBlobStreamWithRef(ctx, i)),
       ensureBlobRef: async (input) => {
         const ref = await ensureBlobRef(ctx, input);
         if (input.asset) {
@@ -322,20 +343,7 @@ export function createRegistryDataService(
           await deleteRegistryAssetRef(ctx, { digest: existing.digest, scope, role: input.role });
         }
         const asset = assetForWrite(ctx, input);
-        const scanInput = input.scanInput;
-        if (scanInput && env.SCANNER_ENABLED) {
-          return db.transaction(async (tx) => {
-            const row = await upsertRegistryAsset(ctx, asset, tx);
-            await recordArtifactScanOutbox(
-              ctx.repo,
-              scanInput,
-              () => captureTelemetryContext(),
-              tx,
-            );
-            return row;
-          });
-        }
-        return upsertRegistryAsset(ctx, asset);
+        return upsertAssetWithOptionalScan(ctx, asset, input.scanInput);
       },
       findByScope: (input) => findRegistryAssetByScope(ctx, input),
       list: (input) =>
@@ -412,5 +420,3 @@ export function createRegistryDataService(
     },
   };
 }
-
-export { publisherOf };

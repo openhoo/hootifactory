@@ -13,6 +13,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { EmptyState, Field, SubmitButton } from "@/components/common";
+import { QueryBoundary } from "@/components/query-boundary";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -27,7 +28,6 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Stepper } from "@/components/ui/stepper";
 import { Textarea } from "@/components/ui/textarea";
 import { useOrg } from "@/features/orgs/context";
-import { Loading } from "@/layout/app-shell";
 import { ApiError, api, apiErrorMessage } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
@@ -341,21 +341,7 @@ function renderFormatStep({
   onSelect: (id: string) => void;
   error?: string;
 }): ReactNode {
-  if (modules.isLoading) return <Loading />;
-  if (modules.isError)
-    return (
-      <EmptyState
-        icon={<Boxes className="size-5" />}
-        title="Couldn't load formats"
-        description="Check your connection or permissions and try again."
-        action={
-          <Button variant="outline" size="sm" onClick={() => modules.refetch()}>
-            Retry
-          </Button>
-        }
-      />
-    );
-  if (moduleOptions.length === 0)
+  if (!modules.isLoading && !modules.isError && moduleOptions.length === 0) {
     return (
       <EmptyState
         icon={<Boxes className="size-5" />}
@@ -363,6 +349,7 @@ function renderFormatStep({
         description="An operator needs to enable at least one registry module."
       />
     );
+  }
 
   const q = query.trim().toLowerCase();
   const filtered = q
@@ -372,53 +359,59 @@ function renderFormatStep({
     : moduleOptions;
 
   return (
-    <div className="space-y-3">
-      <div className="relative">
-        <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-        <Input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search formats…"
-          className="h-9 pl-8"
-          aria-label="Search formats"
-          data-testid="repo-format-search"
-        />
+    <QueryBoundary
+      query={modules}
+      icon={<Boxes className="size-5" />}
+      title="Couldn't load formats"
+    >
+      <div className="space-y-3">
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search formats…"
+            className="h-9 pl-8"
+            aria-label="Search formats"
+            data-testid="repo-format-search"
+          />
+        </div>
+        {filtered.length ? (
+          <RadioGroup
+            value={value}
+            onValueChange={onSelect}
+            aria-label="Registry format"
+            className="grid max-h-[18rem] grid-cols-2 gap-2 overflow-y-auto sm:grid-cols-3"
+          >
+            {filtered.map((m) => (
+              <label
+                key={m.id}
+                htmlFor={`repo-format-radio-${m.id}`}
+                data-testid={`repo-format-${m.id}`}
+                className={cn(
+                  "flex cursor-pointer flex-col gap-0.5",
+                  CARD_BASE,
+                  value === m.id ? CARD_SELECTED : CARD_IDLE,
+                )}
+              >
+                <RadioGroupItem id={`repo-format-radio-${m.id}`} value={m.id} className="sr-only" />
+                <span className="text-sm font-medium">{m.displayName}</span>
+                <span className="font-mono text-xs text-muted-foreground">{m.mountSegment}</span>
+              </label>
+            ))}
+          </RadioGroup>
+        ) : (
+          <p className="py-6 text-center text-sm text-muted-foreground">
+            No formats match “{query}”.
+          </p>
+        )}
+        {error && (
+          <p className="text-sm text-destructive" role="alert">
+            {error}
+          </p>
+        )}
       </div>
-      {filtered.length ? (
-        <RadioGroup
-          value={value}
-          onValueChange={onSelect}
-          aria-label="Registry format"
-          className="grid max-h-[18rem] grid-cols-2 gap-2 overflow-y-auto sm:grid-cols-3"
-        >
-          {filtered.map((m) => (
-            <label
-              key={m.id}
-              htmlFor={`repo-format-radio-${m.id}`}
-              data-testid={`repo-format-${m.id}`}
-              className={cn(
-                "flex cursor-pointer flex-col gap-0.5",
-                CARD_BASE,
-                value === m.id ? CARD_SELECTED : CARD_IDLE,
-              )}
-            >
-              <RadioGroupItem id={`repo-format-radio-${m.id}`} value={m.id} className="sr-only" />
-              <span className="text-sm font-medium">{m.displayName}</span>
-              <span className="font-mono text-xs text-muted-foreground">{m.mountSegment}</span>
-            </label>
-          ))}
-        </RadioGroup>
-      ) : (
-        <p className="py-6 text-center text-sm text-muted-foreground">
-          No formats match “{query}”.
-        </p>
-      )}
-      {error && (
-        <p className="text-sm text-destructive" role="alert">
-          {error}
-        </p>
-      )}
-    </div>
+    </QueryBoundary>
   );
 }
 

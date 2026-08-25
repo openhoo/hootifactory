@@ -87,9 +87,7 @@ export function parseChefUpstreamVersion(value: unknown): ChefUpstreamVersion | 
   // undefined and buildChefVersionMeta defaults to the local ingest time.
   const publishedRaw = value.published_at;
   const published =
-    typeof publishedRaw === "string" &&
-    publishedRaw.length >= 1 &&
-    publishedRaw.length <= 64
+    typeof publishedRaw === "string" && publishedRaw.length >= 1 && publishedRaw.length <= 64
       ? publishedRaw
       : undefined;
   return {

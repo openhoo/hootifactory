@@ -14,6 +14,7 @@ import {
   type RouteMatch,
   registryAdapter,
   repoResponseCache,
+  requireRegistryPackage,
   type SearchQuery,
   type SearchResult,
   serveRegistryBlob,
@@ -72,10 +73,6 @@ class NpmAdapterState {
     maxEntries: PACKUMENT_CACHE_MAX_ENTRIES,
   });
 
-  requiredPermission(method: HttpMethod, match?: RouteMatch): Permission {
-    return this.requiredRoutePermission(method, match);
-  }
-
   requiredRoutePermission(method: HttpMethod, match?: RouteMatch): Permission {
     const action =
       method === "GET" || method === "HEAD" || match?.entry.handlerId.startsWith("audit")
@@ -93,10 +90,6 @@ class NpmAdapterState {
           }
         : {}),
     };
-  }
-
-  async findPackage(ctx: RegistryRequestContext, name: string) {
-    return ctx.data.packages.findByName(name);
   }
 
   async liveVersionsFor(
@@ -174,7 +167,7 @@ class NpmAdapterState {
     ctx: RegistryRequestContext,
   ): Promise<RegistryMetadata | null> {
     name = parseNpmName(name);
-    const pkg = await this.findPackage(ctx, name);
+    const pkg = await ctx.data.packages.findByName(name);
     if (!pkg) return null;
     const tags = await this.distTags(ctx, pkg);
     const token = await this.packumentToken(ctx, pkg, tags);
@@ -203,8 +196,7 @@ class NpmAdapterState {
 
   async packument(name: string, req: Request, ctx: RegistryRequestContext): Promise<Response> {
     name = parseNpmName(name);
-    const pkg = await this.findPackage(ctx, name);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, name);
     const tags = await this.distTags(ctx, pkg);
     const token = await this.packumentToken(ctx, pkg, tags);
     const cached = await this.packumentEntry(ctx, name, pkg, tags, token);
@@ -223,8 +215,7 @@ class NpmAdapterState {
     ctx: RegistryRequestContext,
   ): Promise<Response> {
     name = parseNpmName(name);
-    const pkg = await this.findPackage(ctx, name);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, name);
     const distVersion = versionFromTarballFilename(name, filename);
     const version = distVersion ? await this.versionRow(ctx, pkg, distVersion) : null;
     const metadata = version ? parseNpmStoredVersionMetadata(version.metadata) : null;
@@ -255,8 +246,7 @@ class NpmAdapterState {
 
   async distTagsList(name: string, ctx: RegistryRequestContext): Promise<Response> {
     name = parseNpmName(name);
-    const pkg = await this.findPackage(ctx, name);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, name);
     return Response.json(await this.distTags(ctx, pkg));
   }
 
@@ -267,8 +257,7 @@ class NpmAdapterState {
     ctx: RegistryRequestContext,
   ): Promise<Response> {
     name = parseNpmName(name);
-    const pkg = await this.findPackage(ctx, name);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, name);
     tag = parseNpmDistTag(tag);
     const version = parseNpmDistTagRequestBody(await req.text());
     const row = await this.versionRow(ctx, pkg, version);
@@ -282,8 +271,7 @@ class NpmAdapterState {
 
   async distTagDelete(name: string, tag: string, ctx: RegistryRequestContext): Promise<Response> {
     name = parseNpmName(name);
-    const pkg = await this.findPackage(ctx, name);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, name);
     tag = parseNpmDistTag(tag);
     if (tag === "latest") {
       throw Errors.denied("cannot delete the 'latest' dist-tag");

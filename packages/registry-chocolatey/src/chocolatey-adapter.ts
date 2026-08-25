@@ -7,7 +7,11 @@ import {
   type RegistryRequestContext,
   type RegistryRouteParamSpec,
   registryAdapter,
+  requireLiveRegistryVersion,
+  requireRegistryPackage,
+  type StoredVersionRow,
   serveRegistryBlob,
+  storedVersionRows,
   textResponseWithEtag,
 } from "@hootifactory/registry";
 import {
@@ -37,9 +41,12 @@ import {
   unquoteODataLiteral,
 } from "./chocolatey-validation";
 
-type StoredChocolateyVersionRow = Omit<RegistryPackageVersionRow, "metadata"> & {
-  metadata: ChocolateyVersionMeta;
-};
+type StoredChocolateyVersionRow = StoredVersionRow<ChocolateyVersionMeta>;
+
+interface ChocolateyEntryFlags {
+  absoluteLatest?: StoredChocolateyVersionRow;
+  stableLatest?: StoredChocolateyVersionRow;
+}
 
 const SEARCH_PACKAGE_PAGE_SIZE = 100;
 const MAX_SEARCH_SCANNED_PACKAGES = 1_000;
@@ -94,23 +101,20 @@ class ChocolateyAdapterState {
     });
   }
 
-  async findPkg(ctx: RegistryRequestContext, id: string) {
-    return ctx.data.packages.findByName(id.toLowerCase());
-  }
+  private readonly entryFlagsCache = new WeakMap<
+    StoredChocolateyVersionRow[],
+    ChocolateyEntryFlags
+  >();
 
   /** Parse + filter raw version rows into stored rows, sorted ascending by version. */
   storedVersions(
     rows: RegistryPackageVersionRow[],
     opts: { includeUnlisted?: boolean } = {},
   ): StoredChocolateyVersionRow[] {
-    return rows
-      .flatMap((row) => {
-        const metadata = parseChocolateyVersionMeta(row.metadata);
-        if (!metadata) return [];
-        if (!opts.includeUnlisted && metadata.listed === false) return [];
-        return [{ ...row, metadata }];
-      })
-      .sort((a, b) => compareChocolateyVersions(a.version, b.version));
+    return storedVersionRows(rows, parseChocolateyVersionMeta, {
+      compare: compareChocolateyVersions,
+      includeUnlisted: opts.includeUnlisted,
+    });
   }
 
   /** Live versions for a package, newest-version metadata parsed + sorted ascending. */
@@ -127,17 +131,30 @@ class ChocolateyAdapterState {
     row: StoredChocolateyVersionRow,
   ): ChocolateyEntryInput {
     // NuGet computes IsLatestVersion/IsAbsoluteLatestVersion over LISTED versions
-    // only — an unlisted newest version never suppresses a listed one.
-    const listed = rows.filter((r) => r.metadata.listed !== false);
-    const stable = listed.filter((r) => !isPrereleaseChocolateyVersion(r.version));
-    const absoluteLatest = listed[listed.length - 1];
-    const stableLatest = stable[stable.length - 1];
+    // only — an unlisted newest version never suppresses a listed one. The flags
+    // are per-package constants; memoize them per rows array (O(n) not O(n²)).
+    const { absoluteLatest, stableLatest } = this.latestFlags(rows);
     return {
       metadata: row.metadata,
       isLatestVersion: row.version === stableLatest?.version,
       isAbsoluteLatestVersion: row.version === absoluteLatest?.version,
       published: toEdmDateTime(row.createdAt),
     };
+  }
+
+  /** Newest listed version and newest listed non-prerelease version of one package. */
+  private latestFlags(rows: StoredChocolateyVersionRow[]): ChocolateyEntryFlags {
+    let flags = this.entryFlagsCache.get(rows);
+    if (!flags) {
+      const listed = rows.filter((r) => r.metadata.listed !== false);
+      const stable = listed.filter((r) => !isPrereleaseChocolateyVersion(r.version));
+      flags = {
+        absoluteLatest: listed[listed.length - 1],
+        stableLatest: stable[stable.length - 1],
+      };
+      this.entryFlagsCache.set(rows, flags);
+    }
+    return flags;
   }
 
   /**
@@ -179,8 +196,7 @@ class ChocolateyAdapterState {
     const id = parseChocolateyId(parsedKey.id);
     const norm = normalizeChocolateyVersion(parseChocolateyVersion(parsedKey.version));
     if (!norm) throw Errors.notFound();
-    const pkg = await this.findPkg(ctx, id);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, id.toLowerCase());
     const rows = await this.listVersions(ctx, pkg, { includeUnlisted: true });
     const row = rows.find((r) => r.version === norm);
     if (!row) throw Errors.notFound();
@@ -196,7 +212,7 @@ class ChocolateyAdapterState {
     const rawId = unquoteODataLiteral(new URL(req.url).searchParams.get("id"));
     if (!rawId) return textResponseWithEtag(req, buildFeed(base, []), feedHeaders());
     const id = parseChocolateyId(rawId);
-    const pkg = await this.findPkg(ctx, id);
+    const pkg = await ctx.data.packages.findByName(id.toLowerCase());
     if (!pkg) return textResponseWithEtag(req, buildFeed(base, []), feedHeaders());
     const rows = await this.listVersions(ctx, pkg, { includeUnlisted: true });
     const entries = rows.map((row) => buildEntry(base, this.entryInput(rows, row)));
@@ -247,8 +263,7 @@ class ChocolateyAdapterState {
   ): Promise<Response> {
     const norm = normalizeChocolateyVersion(version);
     if (!norm) throw Errors.notFound();
-    const pkg = await this.findPkg(ctx, id);
-    if (!pkg) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, id.toLowerCase());
     const row = await ctx.data.versions.findLive(pkg, norm);
     const digest = parseChocolateyVersionMeta(row?.metadata)?.nupkgDigest;
     if (!digest) throw Errors.notFound();
@@ -264,10 +279,8 @@ class ChocolateyAdapterState {
   async unlist(id: string, version: string, ctx: RegistryRequestContext): Promise<Response> {
     const norm = normalizeChocolateyVersion(version);
     if (!norm) throw Errors.notFound();
-    const pkg = await this.findPkg(ctx, id);
-    if (!pkg) throw Errors.notFound();
-    const row = await ctx.data.versions.findLive(pkg, norm);
-    if (!row) throw Errors.notFound();
+    const pkg = await requireRegistryPackage(ctx, id.toLowerCase());
+    const row = await requireLiveRegistryVersion(ctx, pkg, norm);
     const metadata = parseChocolateyVersionMeta(row.metadata);
     if (!metadata) throw Errors.notFound();
     await ctx.data.versions.updateMetadata(row, { ...metadata, listed: false });

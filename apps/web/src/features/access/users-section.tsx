@@ -2,7 +2,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { EmptyState, Field, Pill, SubmitButton } from "@/components/common";
+import { Field, Pill, SubmitButton } from "@/components/common";
+import { QueryBoundary } from "@/components/query-boundary";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -14,7 +15,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Loading } from "@/layout/app-shell";
 import { api, apiErrorMessage } from "@/lib/api";
 import { displayUser, usePermissions } from "./shared";
 
@@ -144,11 +144,7 @@ export function UsersSection({
           </SubmitButton>
         </form>
 
-        {usersQ.isLoading ? (
-          <Loading />
-        ) : usersQ.isError ? (
-          <EmptyState icon={<Users className="size-5" />} title="Users unavailable" />
-        ) : (
+        <QueryBoundary query={usersQ} icon={<Users className="size-5" />} title="Users unavailable">
           <Table>
             <TableHeader>
               <TableRow>
@@ -190,7 +186,7 @@ export function UsersSection({
               ))}
             </TableBody>
           </Table>
-        )}
+        </QueryBoundary>
       </CardContent>
     </Card>
   );

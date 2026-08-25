@@ -211,44 +211,58 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function reapExpiredUploads(batchSize: number): Promise<void> {
+/**
+ * Shared maintenance-sweep skeleton: run one sweep under its span, log when it
+ * actually did work, and absorb whole-sweep failures so the maintenance
+ * scheduler never aborts the loop.
+ */
+async function runSweep<T extends object>(input: {
+  spanName: string;
+  attrs: Parameters<typeof withSpan>[1];
+  run: () => Promise<T>;
+  shouldLog: (result: T) => boolean;
+  logMessage: string;
+  logFields?: (result: T) => unknown;
+  errorMessage: string;
+}): Promise<void> {
   try {
-    const result = await withSpan(
-      "upload_sessions.reap_expired",
-      { "upload_reaper.batch_size": batchSize },
-      () => reapExpiredContentUploadSessions({ limit: batchSize }),
-    );
-    if (result.aborted > 0 || result.cleaned > 0) {
-      logger.info("expired upload sessions reaped", {
-        aborted: result.aborted,
-        cleaned: result.cleaned,
-      });
+    const result = await withSpan(input.spanName, input.attrs, input.run);
+    if (input.shouldLog(result)) {
+      logger.info(input.logMessage, input.logFields ? input.logFields(result) : result);
     }
   } catch (err) {
-    logger.error("expired upload session reaper failed", { error: err });
+    logger.error(input.errorMessage, { error: err });
   }
 }
 
+export async function reapExpiredUploads(batchSize: number): Promise<void> {
+  return runSweep({
+    spanName: "upload_sessions.reap_expired",
+    attrs: { "upload_reaper.batch_size": batchSize },
+    errorMessage: "expired upload session reaper failed",
+    run: () => reapExpiredContentUploadSessions({ limit: batchSize }),
+    shouldLog: (result) => result.aborted > 0 || result.cleaned > 0,
+    logMessage: "expired upload sessions reaped",
+    logFields: (result) => ({ aborted: result.aborted, cleaned: result.cleaned }),
+  });
+}
+
 export async function sweepBlobs(batchSize: number, graceSeconds: number): Promise<void> {
-  try {
-    const result = await withSpan(
-      "blob_gc.sweep",
-      {
-        "blob_gc.batch_size": batchSize,
-        "blob_gc.grace_seconds": graceSeconds,
-      },
-      () =>
-        sweepUnreferencedCasBlobs({
-          limit: batchSize,
-          graceMs: graceSeconds * 1000,
-        }),
-    );
-    if (result.candidates > 0 || result.reclaimed > 0) {
-      logger.info("unreferenced CAS blobs swept", result);
-    }
-  } catch (err) {
-    logger.error("unreferenced CAS blob sweeper failed", { error: err });
-  }
+  return runSweep({
+    spanName: "blob_gc.sweep",
+    attrs: {
+      "blob_gc.batch_size": batchSize,
+      "blob_gc.grace_seconds": graceSeconds,
+    },
+    errorMessage: "unreferenced CAS blob sweeper failed",
+    run: () =>
+      sweepUnreferencedCasBlobs({
+        limit: batchSize,
+        graceMs: graceSeconds * 1000,
+      }),
+    shouldLog: (result) => result.candidates > 0 || result.reclaimed > 0,
+    logMessage: "unreferenced CAS blobs swept",
+  });
 }
 
 /**
@@ -261,16 +275,14 @@ export async function applyRetentionPolicies(
   batchSize: number,
   sweep: typeof applyDueRetentionPolicies = applyDueRetentionPolicies,
 ): Promise<void> {
-  try {
-    const result = await withSpan("retention.apply", { "retention.batch_size": batchSize }, () =>
-      sweep({ limit: batchSize }),
-    );
-    if (result.policies > 0) {
-      logger.info("scheduled retention sweep completed", result);
-    }
-  } catch (err) {
-    logger.error("scheduled retention sweep failed", { error: err });
-  }
+  return runSweep({
+    spanName: "retention.apply",
+    attrs: { "retention.batch_size": batchSize },
+    errorMessage: "scheduled retention sweep failed",
+    run: () => sweep({ limit: batchSize }),
+    shouldLog: (result) => result.policies > 0,
+    logMessage: "scheduled retention sweep completed",
+  });
 }
 
 export async function reclaimStuckScans(
@@ -441,7 +453,14 @@ export async function runScanCycle(
       config.scanDeadlineMs ??
       Math.round(config.scanReclaimTimeoutSeconds * 1000 * DEFAULT_SCAN_DEADLINE_FRACTION);
     await mapWithBoundedConcurrency(intents, config.concurrency, (intent) =>
-      processClaimedIntent(intent, scannerRuntime, config.maxAttempts, deps, heartbeatMs, deadlineMs),
+      processClaimedIntent(
+        intent,
+        scannerRuntime,
+        config.maxAttempts,
+        deps,
+        heartbeatMs,
+        deadlineMs,
+      ),
     );
     return intents.length;
   } catch (err) {

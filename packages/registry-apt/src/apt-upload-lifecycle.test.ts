@@ -110,4 +110,55 @@ describe("handleAptUpload", () => {
     });
     expect(res.status).toBe(409);
   });
+
+  test("releases the blob ref on a pre-commit failure (versions.upsert throws)", async () => {
+    const { ctx } = setup();
+    const released: string[] = [];
+    ctx.data.content.releaseBlobRef = async ({ digest }) => {
+      released.push(digest);
+    };
+    ctx.data.versions.upsert = async () => {
+      throw new Error("version write failed");
+    };
+    await expect(
+      handleAptUpload({
+        poolPath: POOL,
+        suite: "stable",
+        component: "main",
+        req: new Request(`https://r.test/apt/o/r/${POOL}`, {
+          method: "PUT",
+          body: makeDeb(CONTROL),
+        }),
+        ctx,
+      }),
+    ).rejects.toThrow("version write failed");
+    // Pre-commit: the version row never landed, so the CAS ref must go.
+    expect(released).toEqual([stored.digest]);
+  });
+
+  test("does NOT release the blob ref after the version row committed", async () => {
+    const { ctx } = setup();
+    const released: string[] = [];
+    ctx.data.content.releaseBlobRef = async ({ digest }) => {
+      released.push(digest);
+    };
+    ctx.data.assets.upsert = async () => {
+      // Fails only AFTER versions.upsert already committed; releasing now
+      // would leave the version pointing at a GC-eligible blob.
+      throw new Error("asset write failed");
+    };
+    expect(
+      handleAptUpload({
+        poolPath: POOL,
+        suite: "stable",
+        component: "main",
+        req: new Request(`https://r.test/apt/o/r/${POOL}`, {
+          method: "PUT",
+          body: makeDeb(CONTROL),
+        }),
+        ctx,
+      }),
+    ).rejects.toThrow("asset write failed");
+    expect(released).toEqual([]);
+  });
 });

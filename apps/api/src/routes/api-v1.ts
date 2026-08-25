@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { describeRoute, generateSpecs, openAPIRouteHandler } from "hono-openapi";
+import { escapeHtml } from "../lib/escape-html";
 import type { AppEnv } from "../types";
 import { registerApiV1AccessManagementRoutes } from "./api-v1-access-management-routes";
 import { registerApiV1ContentRoutes } from "./api-v1-content-routes";
@@ -30,15 +31,6 @@ const openAPIOptions = {
   },
   exclude: ["/docs", "/openapi.json"],
 };
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#x27;");
-}
 
 apiV1Router.get("/docs", describeRoute({ hide: true }), async (c) => {
   const spec = await generateSpecs(apiV1Router, openAPIOptions);

@@ -166,7 +166,9 @@ const LEGACY_DECODERS: Record<string, TextDecoder> = {
  */
 function decodeDescriptionText(bytes: Uint8Array): string {
   const text = new TextDecoder().decode(bytes);
-  const declared = parseControlFields(text).Encoding?.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+  const declared = parseControlFields(text)
+    .Encoding?.replace(/[^a-zA-Z0-9]/g, "")
+    .toLowerCase();
   const decoder = declared === undefined ? undefined : LEGACY_DECODERS[declared];
   if (decoder === undefined) return text;
   return stripEncodingField(decoder.decode(bytes));

@@ -122,6 +122,7 @@ describe("Hackage adapter", () => {
       { method: "GET", pattern: "/01-index.tar", handlerId: "indexPlain" },
       { method: "GET", pattern: "/00-index.tar.gz", handlerId: "indexLegacy" },
       { method: "POST", pattern: "/packages/", handlerId: "publishUpload" },
+      { method: "POST", pattern: "/upload", handlerId: "publishUpload" },
       {
         method: "GET",
         pattern: "/package/:id/preferred-versions",

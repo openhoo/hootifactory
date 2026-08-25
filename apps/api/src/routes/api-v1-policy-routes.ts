@@ -15,6 +15,7 @@ import {
 import { applyRetention } from "@hootifactory/registry-platform/repositories";
 import { isValidRepositoryPattern } from "@hootifactory/scan-core";
 import type { Hono } from "hono";
+import { auditSuccess } from "../lib/audit-success";
 import type { AppEnv } from "../types";
 import {
   authorizePolicy,
@@ -27,7 +28,6 @@ import {
   validateJsonV1,
   validateV1,
 } from "./api-v1-helpers";
-import { AUDIT_RESULT, audit } from "./http";
 
 export function registerApiV1PolicyRoutes(apiV1Router: Hono<AppEnv>) {
   apiV1Router.post(
@@ -78,13 +78,11 @@ export function registerApiV1PolicyRoutes(apiV1Router: Hono<AppEnv>) {
         mode: parsedBody.data.mode,
         blockOnSeverity: parsedBody.data.blockOnSeverity ?? null,
       });
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "scan_policy.create",
-        result: AUDIT_RESULT.success,
         resourceType: "scan_policy",
         resourceId: row?.id,
-        principal: c.get("principal"),
         detail: { repositoryPattern, mode: parsedBody.data.mode },
       });
       return dataResponse(c, row, 201);
@@ -140,12 +138,10 @@ export function registerApiV1PolicyRoutes(apiV1Router: Hono<AppEnv>) {
         maxStorageBytes: parsedBody.data.maxStorageBytes ?? null,
         maxArtifacts: parsedBody.data.maxArtifacts ?? null,
       });
-      audit(c, {
+      auditSuccess(c, {
         orgId: params.data.orgId,
         action: "quota.set",
-        result: AUDIT_RESULT.success,
         resourceType: "quota",
-        principal: c.get("principal"),
       });
       return dataResponse(c, { ok: true });
     },
@@ -184,13 +180,11 @@ export function registerApiV1PolicyRoutes(apiV1Router: Hono<AppEnv>) {
       );
       if (!parsedBody.ok) return parsedBody.response;
       const pruned = await applyRetention(repo.id, parsedBody.data.keepLastN);
-      audit(c, {
+      auditSuccess(c, {
         orgId: repo.orgId,
         action: "retention.apply",
-        result: AUDIT_RESULT.success,
         resourceType: "repository",
         resourceId: repo.id,
-        principal: c.get("principal"),
         detail: { keepLastN: parsedBody.data.keepLastN, pruned },
       });
       return dataResponse(c, { pruned });

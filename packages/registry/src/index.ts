@@ -33,6 +33,7 @@ export {
   zodIssueTree,
 } from "@hootifactory/core";
 export * from "./plugin/adapter";
+export * from "./plugin/adapters-shared";
 export * from "./plugin/auth";
 export * from "./plugin/data";
 export * from "./plugin/digest-schema";

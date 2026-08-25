@@ -71,6 +71,6 @@ export async function handleHackagePublish(
     versionConflict: (pkg) => ctx.data.versions.exists(pkg, version),
     conflictResponse: () => Response.json({ error: "version already exists" }, { status: 409 }),
     successResponse: () =>
-      Response.json({ ok: true, package: `${name}-${version}` }, { status: 200 }),
+      Response.json({ ok: true, package: `${name}-${version}` }, { status: 201 }),
   });
 }

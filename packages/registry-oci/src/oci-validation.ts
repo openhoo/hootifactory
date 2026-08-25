@@ -61,10 +61,6 @@ export const OciCommitUploadQuerySchema = z.strictObject({
 });
 
 const ManifestReferenceSchema = z.string().min(1).max(256);
-const ContentRangeHeaderSchema = z
-  .string()
-  .trim()
-  .regex(/^(?:bytes\s+)?\d+-\d+(?:\/(?:\d+|\*))?$/i);
 const BlobRangeHeaderSchema = z
   .string()
   .trim()
@@ -271,10 +267,9 @@ export function manifestAnnotations(
 
 function parseContentRange(value: string | null): { start: number; end: number } | null {
   if (!value) return null;
-  const parsed = ContentRangeHeaderSchema.safeParse(value);
-  if (!parsed.success)
-    throw Errors.blobUploadInvalid({ reason: "invalid content-range", contentRange: value });
-  const match = /^(?:bytes\s+)?(\d+)-(\d+)(?:\/(?:\d+|\*))?$/i.exec(parsed.data);
+  // The header schema already validated this exact pattern; match once here
+  // with capture groups instead of parsing the same header twice.
+  const match = /^(?:bytes\s+)?(\d+)-(\d+)(?:\/(?:\d+|\*))?$/i.exec(value.trim());
   if (!match)
     throw Errors.blobUploadInvalid({ reason: "invalid content-range", contentRange: value });
   const start = Number(match[1]);
@@ -363,10 +358,6 @@ export function parseBlobRange(
  */
 export function manifestBlobDigests(raw: string): string[] {
   return ociManifestReferences(raw).blobs;
-}
-
-export function manifestManifestDigests(raw: string): string[] {
-  return ociManifestReferences(raw).manifests;
 }
 
 export function manifestReferences(manifest: unknown): OciManifestReferenceLists {

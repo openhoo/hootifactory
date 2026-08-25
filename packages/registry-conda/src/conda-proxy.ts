@@ -1,6 +1,6 @@
 import {
   mapWithBoundedConcurrency,
-  type RegistryPackageRow,
+  type RegistryPackageSummaryRow,
   type RegistryRequestContext,
   readBoundedBytes,
   upstreamFetch,
@@ -88,25 +88,49 @@ export async function handleCondaProxyIngest(
   // Skip versions that are already stored locally and apply the per-refresh
   // cap only to packages that still need mirroring: capping the raw document
   // order instead would mirror the same first N entries on every refresh and
-  // never reach anything behind them.
-  const pkgByName = new Map<string, Promise<RegistryPackageRow | null>>();
-  const pending: typeof entries = [];
+  // never reach anything behind them. Existence is resolved set-based — two
+  // queries for the whole repository no matter how many entries the upstream
+  // document lists — so a fully-mirrored channel cannot degrade a refresh
+  // into one database lookup per entry.
+  const storedPackages = await ctx.data.packages.list();
+  const liveVersionsByPackageId = new Map<string, Set<string>>();
+  for (const [packageId, rows] of await ctx.data.versions.listLiveForPackages(storedPackages)) {
+    liveVersionsByPackageId.set(packageId, new Set(rows.map((row) => row.version)));
+  }
+  const pkgByName = new Map(storedPackages.map((pkg) => [pkg.name, pkg]));
+
+  // Classify every entry against the batch results without per-entry queries.
+  // The live-version sets skip stored entries immediately; remaining
+  // candidates fall back to the same per-version predicate `mirrorPackage`
+  // uses below (it also matches soft-deleted rows), re-checked under bounded
+  // concurrency so candidate accounting stays exact.
+  const candidates: Array<{
+    entry: (typeof entries)[number];
+    pkg: RegistryPackageSummaryRow | null;
+    versionKey: string;
+    existsRemotely: boolean;
+  }> = [];
   let confirmedExisting = 0;
   for (const entry of entries) {
     const identity = entryStorageIdentity(entry);
     if (!identity) continue;
-    let pkgRequest = pkgByName.get(identity.index.name);
-    if (!pkgRequest) {
-      pkgRequest = ctx.data.packages.findByName(identity.index.name);
-      pkgByName.set(identity.index.name, pkgRequest);
-    }
-    const pkg = await pkgRequest;
-    if (pkg && (await ctx.data.versions.exists(pkg, identity.versionKey))) {
+    const pkg = pkgByName.get(identity.index.name) ?? null;
+    if (pkg && liveVersionsByPackageId.get(pkg.id)?.has(identity.versionKey)) {
       confirmedExisting += 1;
       continue;
     }
-    pending.push(entry);
-    if (pending.length >= CONDA_PROXY_MAX_PACKAGES) break;
+    candidates.push({ entry, pkg, versionKey: identity.versionKey, existsRemotely: false });
+    if (candidates.length >= CONDA_PROXY_MAX_PACKAGES) break;
+  }
+  await mapWithBoundedConcurrency(candidates, CONDA_PROXY_MIRROR_CONCURRENCY, async (candidate) => {
+    candidate.existsRemotely =
+      candidate.pkg !== null &&
+      (await ctx.data.versions.exists(candidate.pkg, candidate.versionKey));
+  });
+  const pending: typeof entries = [];
+  for (const candidate of candidates) {
+    if (candidate.existsRemotely) confirmedExisting += 1;
+    else pending.push(candidate.entry);
   }
   if (pending.length === 0 && confirmedExisting === 0) return false;
 
