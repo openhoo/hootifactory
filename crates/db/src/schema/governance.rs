@@ -56,7 +56,6 @@ row! {
         action: String,
         resource_type: Option<String>,
         resource_id: Option<String>,
-        #[sqlx(json)]
         result: AuditResult,
         ip: Option<String>,
         detail: Option<serde_json::Value>,

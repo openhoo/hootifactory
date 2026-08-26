@@ -5,5 +5,39 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+config = { workspace = true }
+db = { workspace = true }
+futures = { workspace = true }
+registry = { workspace = true }
+registry-platform = { workspace = true }
+registry-runtime = { workspace = true }
+registries = { workspace = true }
+scan-core = { workspace = true }
+scanner = { workspace = true }
+scanners = { workspace = true }
+observability = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+storage = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[[bin]]
+name = "hooti-scan-worker"
+path = "src/main.rs"
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+async-trait = { workspace = true }
+aws-smithy-types = { workspace = true }

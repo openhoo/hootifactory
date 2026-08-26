@@ -5,5 +5,29 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 
+[[bin]]
+name = "hooti-mail-worker"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+config = { workspace = true }
+db = { workspace = true }
+email = { workspace = true }
+observability = { workspace = true }
+queue = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+parking_lot = "0.12"
+sqlx = { workspace = true }
+uuid = { workspace = true }
+
 [lints]
 workspace = true

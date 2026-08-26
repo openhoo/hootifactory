@@ -118,7 +118,7 @@ fn uuid_of(s: &str) -> uuid::Uuid {
 
 /// Invoke the adapter handler for a matched route (`adapterResponse`).
 pub async fn adapter_response(
-    adapter: &Arc<dyn RegistryPlugin>,
+    adapter: Arc<dyn RegistryPlugin>,
     m: RouteMatch,
     req: RegistryRequest,
     ctx: RequestCtx,
@@ -177,8 +177,8 @@ async fn proxy_error(response: RegistryResponse) -> RegistryResponse {
 /// Proxy repo dispatch (`dispatchProxy`): serve locally; on a read miss,
 /// mirror from the upstream via the module hook and retry — never passthrough.
 pub async fn dispatch_proxy(
-    services: &PlatformServices,
-    adapter: &Arc<dyn RegistryPlugin>,
+    services: PlatformServices,
+    adapter: Arc<dyn RegistryPlugin>,
     m: RouteMatch,
     req: RegistryRequest,
     ctx: RequestCtx,
@@ -230,7 +230,8 @@ pub async fn dispatch_proxy(
         .await;
     }
 
-    let local = adapter_response(adapter, m.clone(), request_without_body(&req), ctx.clone()).await;
+    let local =
+        adapter_response(adapter.clone(), m.clone(), request_without_body(&req), ctx.clone()).await;
     if local.status().as_u16() < 400 {
         return local;
     }
@@ -278,32 +279,31 @@ impl VirtualMemberAuthorization {
 /// first-<400-wins in resolution order.
 #[allow(clippy::too_many_arguments)]
 async fn authorize_virtual_members(
-    services: &PlatformServices,
-    adapter: &Arc<dyn RegistryPlugin>,
-    m: &RouteMatch,
+    services: PlatformServices,
+    adapter: Arc<dyn RegistryPlugin>,
+    m: RouteMatch,
     method: http::Method,
-    members: &[ResolvedRepo],
+    members: Vec<ResolvedRepo>,
     parent_principal: Arc<Principal>,
 ) -> Vec<VirtualMemberAuthorization> {
     let concurrency = services.virtual_member_concurrency.max(1);
-    futures::stream::iter(members.iter())
+    futures::stream::iter(members)
         .map(|member| {
             let principal = parent_principal.clone();
+            let adapter = adapter.clone();
+            let m = m.clone();
+            let services = &services;
             let method = method.clone();
             async move {
                 // Convert up front; a conversion failure skips the member
                 // without inventing a fake repo row.
-                let Ok(seam_member) = registry::ResolvedRepo::try_from(member) else {
-                    return VirtualMemberAuthorization {
-                        member: member.clone(),
-                        allowed: false,
-                        member_ctx: None,
-                    };
+                let Ok(seam_member) = registry::ResolvedRepo::try_from(&member) else {
+                    return VirtualMemberAuthorization { member, allowed: false, member_ctx: None };
                 };
                 let member_ctx = build_request_context(services, &seam_member, principal).ok();
                 match &member_ctx {
                     Some(ctx) => {
-                        let permission = match adapter.required_permission(&method, m, ctx) {
+                        let permission = match adapter.required_permission(&method, &m, ctx) {
                             Ok(p) => p,
                             Err(err) => {
                                 tracing::debug!(
@@ -312,7 +312,7 @@ async fn authorize_virtual_members(
                                     "virtual member permission mapping failed"
                                 );
                                 return VirtualMemberAuthorization {
-                                    member: member.clone(),
+                                    member,
                                     allowed: false,
                                     member_ctx,
                                 };
@@ -330,17 +330,9 @@ async fn authorize_virtual_members(
                         resource.visibility = Some(member.visibility);
                         let decision =
                             ctx.authorize_decision(permission.action, Some(resource)).await;
-                        VirtualMemberAuthorization {
-                            member: member.clone(),
-                            allowed: decision.allowed,
-                            member_ctx,
-                        }
+                        VirtualMemberAuthorization { member, allowed: decision.allowed, member_ctx }
                     }
-                    None => VirtualMemberAuthorization {
-                        member: member.clone(),
-                        allowed: false,
-                        member_ctx: None,
-                    },
+                    None => VirtualMemberAuthorization { member, allowed: false, member_ctx: None },
                 }
             }
         })
@@ -467,7 +459,7 @@ fn package_param_value(m: &RouteMatch) -> Option<String> {
 
 /// Hosted repos bypass kind-specific behavior entirely (`dispatchByRepoKind`).
 pub async fn dispatch_hosted(
-    adapter: &Arc<dyn RegistryPlugin>,
+    adapter: Arc<dyn RegistryPlugin>,
     m: RouteMatch,
     req: RegistryRequest,
     ctx: RequestCtx,
@@ -477,9 +469,9 @@ pub async fn dispatch_hosted(
 
 /// Route a matched request by repo kind (`dispatchByRepoKind`).
 pub async fn dispatch_by_repo_kind(
-    services: &PlatformServices,
+    services: PlatformServices,
     kind: types::RepoKind,
-    adapter: &Arc<dyn RegistryPlugin>,
+    adapter: Arc<dyn RegistryPlugin>,
     m: RouteMatch,
     req: RegistryRequest,
     ctx: RequestCtx,
@@ -494,8 +486,8 @@ pub async fn dispatch_by_repo_kind(
 /// Virtual repo dispatch (`dispatchVirtual`): try each member in order; the
 /// first non-error response wins.
 pub async fn dispatch_virtual(
-    services: &PlatformServices,
-    adapter: &Arc<dyn RegistryPlugin>,
+    services: PlatformServices,
+    adapter: Arc<dyn RegistryPlugin>,
     m: RouteMatch,
     req: RegistryRequest,
     ctx: RequestCtx,
@@ -534,10 +526,10 @@ pub async fn dispatch_virtual(
 
     let authorizations = authorize_virtual_members(
         services,
-        adapter,
-        &m,
+        adapter.clone(),
+        m.clone(),
         req.method().clone(),
-        &members,
+        members,
         ctx.principal.clone(),
     )
     .await;
@@ -558,7 +550,8 @@ pub async fn dispatch_virtual(
             continue;
         };
         let res =
-            adapter_response(adapter, m.clone(), request_without_body(&req), member_ctx).await;
+            adapter_response(adapter.clone(), m.clone(), request_without_body(&req), member_ctx)
+                .await;
         if res.status().as_u16() < 400 {
             // Rewrite member mount → virtual mount so clients route follow-ups
             // through the virtual repo.
@@ -593,8 +586,8 @@ pub async fn dispatch_virtual(
 /// member's document, rewrite mounts, merge through the module hook, serve
 /// with a recomputed etag.
 async fn dispatch_virtual_metadata(
-    services: &PlatformServices,
-    adapter: &Arc<dyn RegistryPlugin>,
+    services: PlatformServices,
+    adapter: Arc<dyn RegistryPlugin>,
     m: RouteMatch,
     name: String,
     _req: RegistryRequest,
@@ -612,10 +605,10 @@ async fn dispatch_virtual_metadata(
     };
     let authorizations = authorize_virtual_members(
         services,
-        adapter,
-        &m,
+        adapter.clone(),
+        m,
         http::Method::GET,
-        &members,
+        members,
         ctx.principal.clone(),
     )
     .await;
@@ -670,8 +663,8 @@ async fn dispatch_virtual_metadata(
 /// unexpected member faults drop that member from the merge instead of failing
 /// the whole search.
 async fn dispatch_virtual_search(
-    services: &PlatformServices,
-    adapter: &Arc<dyn RegistryPlugin>,
+    services: PlatformServices,
+    adapter: Arc<dyn RegistryPlugin>,
     m: RouteMatch,
     req: RegistryRequest,
     ctx: RequestCtx,
@@ -687,11 +680,11 @@ async fn dispatch_virtual_search(
         }
     };
     let authorizations = authorize_virtual_members(
-        services,
-        adapter,
-        &m,
+        services.clone(),
+        adapter.clone(),
+        m.clone(),
         req.method().clone(),
-        &members,
+        members,
         ctx.principal.clone(),
     )
     .await;
@@ -750,7 +743,7 @@ async fn dispatch_virtual_search(
                         async move {
                             VirtualMemberResponse {
                                 member: member_ctx.repo.clone(),
-                                response: adapter_response(&adapter, m, request, member_ctx).await,
+                                response: adapter_response(adapter, m, request, member_ctx).await,
                             }
                         }
                     })

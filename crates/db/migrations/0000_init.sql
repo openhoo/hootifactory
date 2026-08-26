@@ -100,7 +100,8 @@ CREATE TABLE "groups" (
 	"managed_by" varchar(32),
 	"external_key" text,
 	"created_at" timestamptz DEFAULT now() NOT NULL,
-	"updated_at" timestamptz DEFAULT now() NOT NULL
+	"updated_at" timestamptz DEFAULT now() NOT NULL,
+	CONSTRAINT "groups_org_id_uq" UNIQUE ("org_id", "id")
 );
 
 CREATE TABLE "group_memberships" (
@@ -570,6 +571,9 @@ CREATE TABLE "retention_policies" (
 -- Foreign keys (ON DELETE semantics copied from the TS references())
 -- ---------------------------------------------------------------------------
 
+-- Backing unique indexes for composite FKs below (must exist before the
+-- ALTER TABLE ... ADD FOREIGN KEY statements that reference them).
+CREATE UNIQUE INDEX "memberships_org_user_uq" ON "memberships" USING btree ("org_id", "user_id");
 ALTER TABLE "memberships" ADD CONSTRAINT "memberships_org_id_organizations_id_fk"
 	FOREIGN KEY ("org_id") REFERENCES "public"."organizations"("id") ON DELETE cascade ON UPDATE no action;
 ALTER TABLE "memberships" ADD CONSTRAINT "memberships_user_id_users_id_fk"
@@ -723,17 +727,14 @@ ALTER TABLE "retention_policies" ADD CONSTRAINT "retention_policies_repository_i
 -- Indexes (names copied from the TS definitions; partial WHERE clauses verbatim)
 -- ---------------------------------------------------------------------------
 
--- tenancy
-CREATE UNIQUE INDEX "memberships_org_user_uq" ON "memberships" USING btree ("org_id", "user_id");
-CREATE INDEX "memberships_user_idx" ON "memberships" USING btree ("user_id");
-CREATE UNIQUE INDEX "groups_org_id_uq" ON "groups" USING btree ("org_id", "id");
-CREATE UNIQUE INDEX "groups_org_slug_uq" ON "groups" USING btree ("org_id", "slug");
 CREATE INDEX "groups_org_idx" ON "groups" USING btree ("org_id");
 CREATE UNIQUE INDEX "groups_external_uq" ON "groups" USING btree ("org_id", "managed_by", "external_key")
 	WHERE "managed_by" IS NOT NULL AND "external_key" IS NOT NULL;
 CREATE UNIQUE INDEX "group_memberships_group_user_uq" ON "group_memberships" USING btree ("group_id", "user_id");
 CREATE INDEX "group_memberships_org_user_idx" ON "group_memberships" USING btree ("org_id", "user_id");
 CREATE INDEX "group_memberships_group_idx" ON "group_memberships" USING btree ("group_id");
+CREATE UNIQUE INDEX "groups_org_slug_uq" ON "groups" USING btree ("org_id", "slug");
+CREATE INDEX "memberships_user_idx" ON "memberships" USING btree ("user_id");
 
 -- auth
 CREATE INDEX "api_tokens_prefix_idx" ON "api_tokens" USING btree ("token_prefix");

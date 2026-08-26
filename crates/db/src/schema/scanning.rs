@@ -28,7 +28,6 @@ row! {
         media_type: Option<String>,
         name: Option<String>,
         version: Option<String>,
-        #[sqlx(json)]
         state: ArtifactState,
         policy_decision: Option<serde_json::Value>,
         created_at: DateTime<Utc>,
@@ -59,12 +58,10 @@ row! {
         id: Uuid,
         artifact_id: Uuid,
         blob_digest: String,
-        #[sqlx(json)]
         scan_type: ScanType,
         scanner: String,
         scanner_version: String,
         db_version: String,
-        #[sqlx(json)]
         status: ScanStatus,
         sbom_json: Option<serde_json::Value>,
         sbom_native_json: Option<serde_json::Value>,
@@ -83,14 +80,12 @@ row! {
         id: Uuid,
         scan_id: Uuid,
         artifact_id: Uuid,
-        #[sqlx(json)]
         r#type: FindingType,
         vuln_id: Option<String>,
         aliases: Option<Vec<String>>,
         purl: Option<String>,
         package_name: Option<String>,
         package_version: Option<String>,
-        #[sqlx(json)]
         severity: Severity,
         cvss_score: Option<f64>,
         fixed_version: Option<String>,
@@ -108,7 +103,6 @@ row! {
         id: Uuid,
         org_id: Uuid,
         repository_pattern: String,
-        #[sqlx(json)]
         mode: PolicyMode,
         block_on_severity: Option<Severity>,
         block_on_malware: String,

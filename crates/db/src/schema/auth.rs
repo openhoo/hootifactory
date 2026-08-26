@@ -13,7 +13,6 @@ row! {
         id: Uuid,
         org_id: Uuid,
         owner_user_id: Option<Uuid>,
-        #[sqlx(json)]
         r#type: TokenType,
         name: String,
         token_hash: String,
@@ -77,7 +76,6 @@ row! {
     /// One-time, email-delivered auth token (SHA-256 hash stored).
     AuthEmailTokenRow {
         id: Uuid,
-        #[sqlx(json)]
         purpose: AuthEmailTokenPurpose,
         user_id: Uuid,
         email: String,

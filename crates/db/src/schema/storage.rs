@@ -13,7 +13,6 @@ row! {
         storage_key: String,
         media_type: Option<String>,
         ref_count: i32,
-        #[sqlx(json)]
         state: BlobState,
         pending_since: Option<DateTime<Utc>>,
         created_at: DateTime<Utc>,
@@ -107,7 +106,6 @@ row! {
         scope: String,
         storage_key: String,
         offset_bytes: i64,
-        #[sqlx(json)]
         state: UploadState,
         multipart: Option<String>,
         expires_at: DateTime<Utc>,

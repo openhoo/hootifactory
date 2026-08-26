@@ -72,8 +72,6 @@ macro_rules! wire_enum {
     };
 }
 
-pub(crate) use wire_enum;
-
 wire_enum! {
     /// How a repository is served (`REPO_KINDS`).
     RepoKind, "RepoKind" {
@@ -357,3 +355,5 @@ mod tests {
         Ok(())
     }
 }
+
+pub(crate) use wire_enum;

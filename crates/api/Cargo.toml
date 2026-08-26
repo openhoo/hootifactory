@@ -5,5 +5,50 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 
+[[bin]]
+name = "hooti-api"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true }
+bytes = { workspace = true }
+base64 = { workspace = true }
+url = "2"
+percent-encoding = { workspace = true }
+hooti-core = { workspace = true }
+chrono = { workspace = true }
+config = { workspace = true }
+contracts = { workspace = true }
+db = { workspace = true }
+flate2 = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper-util = { workspace = true, features = ["server-auto", "server-graceful", "tokio"] }
+auth = { workspace = true }
+sqlx = { workspace = true }
+email = { workspace = true }
+observability = { workspace = true }
+queue = { workspace = true }
+registries = { workspace = true }
+registry = { workspace = true }
+registry-platform = { workspace = true }
+registry-runtime = { workspace = true }
+scan-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+storage = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+types = { workspace = true }
+uuid = { workspace = true }
+
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+async-trait = { workspace = true }
+aws-smithy-types = { workspace = true }

@@ -12,9 +12,7 @@ row! {
         org_id: Uuid,
         name: String,
         module_id: String,
-        #[sqlx(json)]
         kind: RepoKind,
-        #[sqlx(json)]
         visibility: Visibility,
         mount_path: String,
         storage_prefix: String,
