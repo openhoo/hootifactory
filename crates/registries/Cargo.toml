@@ -5,5 +5,37 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 
+[dependencies]
+registry = { workspace = true }
+registry-runtime = { workspace = true }
+types = { workspace = true }
+hooti-core = { workspace = true }
+auth = { workspace = true }
+contracts = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+flate2 = "1"
+futures = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+percent-encoding = { workspace = true }
+quick-xml = "0.37"
+rand = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tar = "0.4"
+tracing = { workspace = true }
+uuid = { workspace = true }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+toml = "0.9"
+
+[dev-dependencies]
+tokio = { workspace = true }
+
 [lints]
 workspace = true

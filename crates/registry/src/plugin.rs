@@ -188,9 +188,17 @@ impl std::fmt::Debug for AppRoute {
 /// provide all protocol-specific behavior behind this interface.
 ///
 /// Deviations from §4.7, deliberate and documented:
-/// - `routes()` returns owned entries (cheap clones of `'static` data) so
-///   descriptors can live in constants; the registry leaks one compiled table
-///   per registration to preserve `&'static RouteEntry` in matches.
+/// - `routes()` returns owned entries (cheap clones of `'static`-string
+///   data) and compiled tables live per-module as `Arc<[CompiledRoute]>`
+///   with owned `RouteEntry` values — `Box::leak` is forbidden by project
+///   rule rs-box-leak, so `RouteMatch.entry` is an owned clone instead of
+///   the sketched `&'static RouteEntry`. Every observable property (stable
+///   handler ids, flags, patterns) is preserved by value semantics.
+/// - [`Self::required_permission`] returns
+///   `Result<Permission, RegistryError>` because TS may THROW a parse error
+///   before permission resolution when param schemas reject; hosts must
+///   surface that error with the module's envelope instead of proceeding to
+///   authorization, and `Result` carries that path without panics.
 /// - optional TS members become explicit `Option`-returning or no-op defaults
 ///   instead of undefined checks at call sites.
 #[async_trait]

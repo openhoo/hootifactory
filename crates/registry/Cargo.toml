@@ -12,6 +12,7 @@ async-trait = { workspace = true }
 axum = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
+futures = { workspace = true }
 http = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }

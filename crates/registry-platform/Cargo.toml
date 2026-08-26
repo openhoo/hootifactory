@@ -7,3 +7,32 @@ license-file.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+hooti-core = { workspace = true }
+types = { workspace = true }
+config = { workspace = true }
+db = { workspace = true }
+storage = { workspace = true }
+auth = { workspace = true }
+registry = { workspace = true }
+scan-core = { workspace = true }
+observability = { workspace = true }
+
+async-trait = { workspace = true }
+aws-smithy-types = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+once_cell = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2"
+uuid = { workspace = true }

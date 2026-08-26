@@ -3,7 +3,7 @@
 //! Port of the relevant parts of `plugin/helpers.ts`: ETag responses,
 //! blob/asset/version serving, immutable-version publish with the
 //! version-conflict flow, cache-control derivation, and sha1 etag hashing.
-//! Blob streaming decisions stay behind [`DataHandle::serve_blob_if_clean`];
+//! Blob streaming decisions stay behind [`RegistryData::serve_blob_if_clean`];
 //! this module computes conditions and composes directives.
 
 pub mod tar;
@@ -364,7 +364,12 @@ pub async fn serve_version_blob<M: Send + Sync + serde::de::DeserializeOwned + '
     ctx: &RequestCtx,
     mut opts: ServeVersionBlobOptions<M>,
 ) -> Result<RegistryResponse, RegistryError> {
-    let Some(pkg) = ctx.data.find_package_by_name(&opts.name).await.map_err(map_data_error)? else {
+    let Some(pkg) = ctx
+        .data
+        .find_package_by_name(ctx.repo.org_id.as_str(), ctx.repo.id.as_str(), &opts.name)
+        .await
+        .map_err(map_data_error)?
+    else {
         return missing_or_not_found(opts.common.missing.take());
     };
     let handle = crate::context::PackageHandle::from(&pkg);

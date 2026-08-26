@@ -4,7 +4,7 @@
 //!
 //! Port of `packages/registry/src` (see `docs/ARCHITECTURE-RUST.md` §4.7).
 //! The SDK stays infrastructure-free: no db/storage/tokio-fs imports —
-//! concrete IO happens in `registry-platform` behind the [`context::DataHandle`]
+//! concrete IO happens in `registry-platform` behind the [`context::RegistryData`]
 //! and closure seams defined here.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
@@ -25,11 +25,19 @@ pub use auth::{
     registry_bearer_auth_challenge_with_service,
 };
 pub use context::{
-    AppRouteCtx, AppRouteResource, AssetSummary, AuthorizeFn, CommitOutcome,
-    CommitVersionBlobInput, DataHandle, EnqueueScanFn, EnqueueScanInput, FindOrCreatePackageInput,
-    IssueBearerTokenFn, IssueBearerTokenInput, PackageHandle, PackageRow, RequestCtx,
-    ResolveRepositoryFn, ResolvedRepo, ScanTag, ServeBlobDirective, ServeBlobRefKey,
-    StoreBlobWithRefInput, StoredBlob, UploadLimits, VersionRow,
+    AppRouteCtx, AppRouteResource, AssetSummary, AssetUpsertInput, AssetWriteInput, AuthorizeFn,
+    BlobPut, BlobRefInfo, ByteStream, ChunkedCompletion, CommitManifestInput, CommitOutcome,
+    CommitVersionBlobInput, ContentTagEntry, ContentTagListOptions, ContentTagPage, DataError,
+    EnqueueScanFn, EnqueueScanInput, EnsuredBlobRef, FindOrCreatePackageInput, IssueBearerTokenFn,
+    IssueBearerTokenInput, ListVersionsOpts, ManifestHandle, ManifestRawRecord, ManifestRecord,
+    MountSource, OciContentStore, PackageHandle, PackageName, PackageRow, PackageSearchResult,
+    PatchDecision, PatchUpdate, PatchVersionRow, Publisher, RegistryData, RequestCtx,
+    ResolveRepositoryFn, ResolvedRepo, ScanTag, ScopedDigests, SearchVersion, ServeBlobDirective,
+    ServeBlobRefKey, StagedBlobStat, StoreBlobStreamWithRefInput, StoreBlobWithRefInput,
+    StoredBlob, TagEntry, TagReplacement, UploadLimits, UploadSession, UploadSessionCreate,
+    UploadSessionState, UpsertVersionBlobInput, UpsertVersionBlobOutcome, Upstream,
+    UpstreamCredentials, VersionBlobInput, VersionDigest, VersionFingerprint, VersionRow,
+    VersionWriteInput,
 };
 pub use descriptor::{Capabilities, CapabilityFlag, ErrorResponseKind, ModuleDescriptor};
 pub use errors::{
@@ -47,10 +55,11 @@ pub use helpers::{
     text_response_with_etag,
 };
 pub use permissions::{
-    ArtifactParamOptions, PackageParamOptions, Permission, PermissionResource,
-    RegistryPermissionRule, artifact_param_resolver, artifact_permission, artifact_rule, by_params,
-    package_param_resolver, package_permission, package_rule, read_only_permission,
-    read_write_input, read_write_permission, route_permission, write_permission,
+    ArtifactParamOptions, ArtifactRuleOptions, PackageParamOptions, PackageRuleOptions, Permission,
+    PermissionInput, PermissionResource, RegistryPermissionRule, artifact_param_resolver,
+    artifact_permission, artifact_rule, by_params, package_param_resolver, package_permission,
+    package_rule, read_only_permission, read_write_input, read_write_permission, route_permission,
+    write_permission,
 };
 pub use plugin::{
     AppRoute, DependencyScanInput, DependencyScanResult, MetadataBody, RegistryMetadata,

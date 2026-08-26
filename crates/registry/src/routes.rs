@@ -175,8 +175,6 @@ pub fn compile_route(entry: RouteEntry) -> CompiledRoute {
 }
 
 /// Compile a whole table; entries are tried in declaration order.
-///
-/// Compile a whole table; entries are tried in declaration order.
 pub fn compile_routes(entries: Vec<RouteEntry>) -> Vec<CompiledRoute> {
     entries.into_iter().map(compile_route).collect()
 }
@@ -562,5 +560,19 @@ mod tests {
             "getBlob",
         );
         assert!(imm.flags.immutable_content_addressed);
+    }
+
+    #[test]
+    fn root_and_empty_patterns_match_ts_anchors() {
+        // Pattern "/" must behave exactly like the TS regex ^/?$: it accepts
+        // both "" and "/" and nothing deeper — pinning the special case that
+        // keeps the trailing-slash rewrite from producing "?/".
+        let compiled = compile_routes(vec![RouteEntry::new(http::Method::GET, "/", "root")]);
+        assert!(compiled[0].regex.is_match(""));
+        assert!(compiled[0].regex.is_match("/"));
+        assert!(!compiled[0].regex.is_match("//"));
+        let m = get(&compiled, "/").unwrap();
+        assert_eq!(m.entry.handler_id, "root");
+        assert!(get(&compiled, "").is_some());
     }
 }

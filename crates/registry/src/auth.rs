@@ -135,6 +135,7 @@ mod tests {
             repo: ResolvedRepo { name: repo_name.to_string(), ..crate::context::test_repo() },
             principal: Arc::new(Principal::Anonymous),
             data: crate::context::test_data_handle(),
+            content: crate::context::test_content_handle(),
             limits: UploadLimits::default(),
             base_url: base_url.to_string(),
             authorize: Arc::new(|_action, _resource| Box::pin(async { types::Decision::ALLOW })),
