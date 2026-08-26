@@ -113,12 +113,14 @@ pub async fn create_repository(
 }
 
 /// Outcome of [`create_repository_for_principal`] (`CreateRepositoryUseCaseResult`).
+#[derive(Debug)]
 pub struct PackageWithRepositoryRow {
     pub pkg_id: uuid::Uuid,
     pub pkg_name: String,
     pub repo: RepositoryRow,
 }
 
+#[derive(Debug)]
 pub enum CreateRepoOutcome {
     Created(Box<RepositoryRow>),
     Rejected { status: StatusCode, code: &'static str, error: String },
@@ -133,8 +135,6 @@ pub async fn create_repository_for_principal(
     org_id: uuid::Uuid,
     request: &contracts::V1CreateRepositoryRequest,
 ) -> CreateRepoOutcome {
-    use contracts::V1Uuid as _;
-
     let decision = auth::authorize_permission(
         &state.db,
         principal,
@@ -341,6 +341,7 @@ pub async fn add_virtual_member(
     }
 }
 
+#[derive(Debug)]
 pub enum VirtualMemberError {
     LimitExceeded,
     OrgMismatch,
@@ -509,6 +510,7 @@ pub async fn list_repository_artifact_summaries(
 }
 
 /// `ArtifactWithRepositoryRow`.
+#[derive(Debug)]
 pub struct ArtifactWithRepositoryRow {
     pub art_id: uuid::Uuid,
     pub art_digest: String,

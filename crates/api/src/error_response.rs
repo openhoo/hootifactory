@@ -51,7 +51,7 @@ pub struct ApplicationErrorResponsePlan {
 }
 
 fn safe_status(status: u16) -> StatusCode {
-    StatusCode::from_u16(u16::from(status))
+    StatusCode::from_u16(status)
         .ok()
         .filter(|s| s.is_client_error() || s.is_server_error())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)

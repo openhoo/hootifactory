@@ -11,7 +11,7 @@ use axum::response::IntoResponse;
 use axum::response::Response;
 use hooti_core::{Errors, RegistryError, RegistryErrorCode};
 use observability::RegistryOutcome;
-use registry::{IssueBearerTokenFn, IssueBearerTokenInput, ResolveRepositoryFn};
+use registry::{IssueBearerTokenFn, ResolveRepositoryFn};
 use std::future::Future;
 use std::pin::Pin;
 use types::{Action, DenialCode, Principal};
@@ -63,23 +63,6 @@ pub fn compression_principal_scope(principal: &Principal) -> String {
         ),
         Principal::RegistryToken { subject, .. } => format!("registry:{subject}"),
         Principal::Anonymous => "anonymous".to_owned(),
-    }
-}
-
-fn seam_repo(repo: &db::RepositoryRow) -> registry::ResolvedRepo {
-    registry::ResolvedRepo {
-        id: repo.id.to_string(),
-        org_id: repo.org_id.to_string(),
-        name: repo.name.clone(),
-        module_id: repo.module_id.clone(),
-        kind: crate::platform_bridge::wire_kind(repo.kind),
-        visibility: crate::platform_bridge::wire_visibility(repo.visibility),
-        mount_path: repo.mount_path.clone(),
-        storage_prefix: repo.storage_prefix.clone(),
-        description: repo.description.clone(),
-        config: repo.config.clone(),
-        created_at: repo.created_at,
-        updated_at: repo.updated_at,
     }
 }
 

@@ -16,11 +16,9 @@ use serde_json::json;
 use std::sync::Arc;
 use types::Principal;
 
-use crate::error_response::ApiError;
 use crate::platform_bridge as bridge;
 use crate::routes::validation::{
-    data_response, error_response, list_response, validate_input, validate_json_body,
-    validate_query,
+    data_response, error_response, list_response, validate_json_body, validate_query,
 };
 use crate::state::AppState;
 
@@ -65,6 +63,9 @@ fn principal_of(request: &axum::http::Request<axum::body::Body>) -> Arc<Principa
 }
 
 /// `requireUserPrincipal`: 401 unless the caller is a user.
+// Error paths carry pre-rendered axum Responses by design; boxing them would
+// add an allocation to every rejection without changing behavior.
+#[allow(clippy::result_large_err)]
 fn require_user(principal: &Principal) -> Result<uuid::Uuid, Response> {
     match principal {
         Principal::User { user_id, .. } => Ok(*user_id),
@@ -128,6 +129,7 @@ fn denied_response(decision: &types::Decision) -> Response {
     )
 }
 
+#[allow(clippy::result_large_err)]
 fn pagination_from(pairs: &[(String, String)]) -> Result<(i64, i64), Response> {
     let parsed: contracts::V1PaginationQuery = validate_query(pairs, "invalid pagination query")?;
     Ok((i64::try_from(parsed.limit).unwrap_or(100), i64::try_from(parsed.offset).unwrap_or(0)))
@@ -143,6 +145,7 @@ fn page_meta(limit: i64, offset: i64, total: usize) -> contracts::V1PaginationMe
 
 // ---- DTO mappers (api-v1-dto.ts) -------------------------------------------
 
+#[allow(clippy::result_large_err)]
 pub(crate) fn repository_dto(
     repo: &db::RepositoryRow,
 ) -> Result<contracts::V1Repository, Response> {
@@ -344,7 +347,7 @@ fn openapi_paths() -> serde_json::Value {
 /// Assemble the `/api/v1` route group (`registerApiV1*Routes`).
 #[allow(clippy::too_many_lines)]
 pub fn api_v1_router() -> axum::Router<AppState> {
-    use axum::routing::{delete, get as r_get, patch, post, put};
+    use axum::routing::{delete, get as r_get, patch, post};
     axum::Router::new()
         .route("/me", r_get(me_handler))
         .route("/permissions", r_get(permissions))
@@ -493,6 +496,7 @@ fn internal(err: impl std::fmt::Display) -> Response {
     error_response(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", "internal server error")
 }
 
+#[allow(clippy::result_large_err)]
 fn parse_uuid(value: &str) -> Result<uuid::Uuid, Response> {
     uuid::Uuid::parse_str(value).map_err(|_| {
         error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", "invalid path parameters")
@@ -590,7 +594,10 @@ async fn orgs_get(
     axum::extract::Path(org_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_uuid) = parse_uuid(&org_id) else { return parse_uuid(&org_id).unwrap_err() };
+    let org_uuid = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     let principal = principal_of(&request);
     if let Err(response) =
         require_action(&state, &principal, types::Action::Read, &org_ref(org_uuid)).await
@@ -823,6 +830,9 @@ fn grant_dto_json(grant: &db::PermissionGrantRow) -> serde_json::Value {
 
 /// `tokenDto` (api-v1-dto.ts): system.admin grants can never occur on tokens.
 #[allow(clippy::too_many_lines)]
+// The fallback permission is guaranteed grantable by the types crate; the
+// expect documents that invariant and cannot fire.
+#[allow(clippy::expect_used)]
 fn token_dto(
     token: &db::ApiTokenRow,
     owner_username: Option<&str>,
@@ -870,14 +880,6 @@ fn token_dto(
         last_used_at: ts(token.last_used_at),
         created_at: contracts::V1WireTimestamp::from(token.created_at),
     }
-}
-
-fn contract_message(err: contracts::ContractError) -> String {
-    err.issues
-        .into_iter()
-        .next()
-        .map(|issue| issue.message)
-        .unwrap_or_else(|| "invalid value".to_owned())
 }
 
 fn ok_response(
@@ -961,8 +963,9 @@ async fn users_update(
     {
         return response;
     }
-    let Ok(user_id) = parse_uuid(&user_id) else {
-        return parse_uuid(&user_id).unwrap_err();
+    let user_id = match parse_uuid(&user_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let body: contracts::V1UpdateUserRequest =
         match json_body(&mut request, "invalid user request").await {
@@ -1013,8 +1016,9 @@ async fn users_active(
     {
         return response;
     }
-    let Ok(user_id) = parse_uuid(&user_id) else {
-        return parse_uuid(&user_id).unwrap_err();
+    let user_id = match parse_uuid(&user_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let body: contracts::V1SetUserActiveRequest =
         match json_body(&mut request, "invalid user request").await {
@@ -1067,8 +1071,9 @@ async fn users_password(
     {
         return response;
     }
-    let Ok(user_id) = parse_uuid(&user_id) else {
-        return parse_uuid(&user_id).unwrap_err();
+    let user_id = match parse_uuid(&user_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let body: contracts::V1AdminPasswordRequest =
         match json_body(&mut request, "invalid password request").await {
@@ -1134,8 +1139,9 @@ async fn memberships_list(
     axum::extract::Path(org_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) = require_permission(
@@ -1148,8 +1154,9 @@ async fn memberships_list(
     {
         return response;
     }
-    let Ok((limit, offset)) = pagination_from(&query_pairs(&request)) else {
-        return pagination_from(&query_pairs(&request)).unwrap_err();
+    let (limit, offset) = match pagination_from(&query_pairs(&request)) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     match auth::list_org_members(&state.db, org_id).await {
         Ok(rows) => {
@@ -1171,8 +1178,9 @@ async fn memberships_add(
     axum::extract::Path(org_id): axum::extract::Path<String>,
     mut request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) = require_permission(
@@ -1218,11 +1226,13 @@ async fn memberships_remove(
     axum::extract::Path((org_id, user_id)): axum::extract::Path<(String, String)>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Ok(user_id) = parse_uuid(&user_id) else {
-        return parse_uuid(&user_id).unwrap_err();
+    let user_id = match parse_uuid(&user_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) = require_permission(
@@ -1254,8 +1264,9 @@ async fn groups_list(
     axum::extract::Path(org_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) =
@@ -1264,8 +1275,9 @@ async fn groups_list(
     {
         return response;
     }
-    let Ok((limit, offset)) = pagination_from(&query_pairs(&request)) else {
-        return pagination_from(&query_pairs(&request)).unwrap_err();
+    let (limit, offset) = match pagination_from(&query_pairs(&request)) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     match auth::list_groups(&state.db, org_id).await {
         Ok(rows) => {
@@ -1287,8 +1299,9 @@ async fn groups_create(
     axum::extract::Path(org_id): axum::extract::Path<String>,
     mut request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) =
@@ -1332,11 +1345,13 @@ async fn groups_update(
     axum::extract::Path((org_id, group_id)): axum::extract::Path<(String, String)>,
     mut request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Ok(group_id) = parse_uuid(&group_id) else {
-        return parse_uuid(&group_id).unwrap_err();
+    let group_id = match parse_uuid(&group_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) =
@@ -1385,11 +1400,13 @@ async fn groups_delete(
     axum::extract::Path((org_id, group_id)): axum::extract::Path<(String, String)>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Ok(group_id) = parse_uuid(&group_id) else {
-        return parse_uuid(&group_id).unwrap_err();
+    let group_id = match parse_uuid(&group_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) =
@@ -1418,11 +1435,13 @@ async fn group_members_list(
     axum::extract::Path((org_id, group_id)): axum::extract::Path<(String, String)>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Ok(group_id) = parse_uuid(&group_id) else {
-        return parse_uuid(&group_id).unwrap_err();
+    let group_id = match parse_uuid(&group_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) =
@@ -1431,8 +1450,9 @@ async fn group_members_list(
     {
         return response;
     }
-    let Ok((limit, offset)) = pagination_from(&query_pairs(&request)) else {
-        return pagination_from(&query_pairs(&request)).unwrap_err();
+    let (limit, offset) = match pagination_from(&query_pairs(&request)) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     match auth::get_group_in_org(&state.db, org_id, group_id).await {
         Ok(Some(_)) => {}
@@ -1459,11 +1479,13 @@ async fn group_members_add(
     axum::extract::Path((org_id, group_id)): axum::extract::Path<(String, String)>,
     mut request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Ok(group_id) = parse_uuid(&group_id) else {
-        return parse_uuid(&group_id).unwrap_err();
+    let group_id = match parse_uuid(&group_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) = require_permission(
@@ -1512,14 +1534,17 @@ async fn group_members_remove(
     axum::extract::Path((org_id, group_id, user_id)): axum::extract::Path<(String, String, String)>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Ok(group_id) = parse_uuid(&group_id) else {
-        return parse_uuid(&group_id).unwrap_err();
+    let group_id = match parse_uuid(&group_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Ok(user_id) = parse_uuid(&user_id) else {
-        return parse_uuid(&user_id).unwrap_err();
+    let user_id = match parse_uuid(&user_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) = require_permission(
@@ -1556,11 +1581,13 @@ async fn group_permissions_list(
     axum::extract::Path((org_id, group_id)): axum::extract::Path<(String, String)>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Ok(group_id) = parse_uuid(&group_id) else {
-        return parse_uuid(&group_id).unwrap_err();
+    let group_id = match parse_uuid(&group_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) = require_permission(
@@ -1573,8 +1600,9 @@ async fn group_permissions_list(
     {
         return response;
     }
-    let Ok((limit, offset)) = pagination_from(&query_pairs(&request)) else {
-        return pagination_from(&query_pairs(&request)).unwrap_err();
+    let (limit, offset) = match pagination_from(&query_pairs(&request)) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     match auth::get_group_in_org(&state.db, org_id, group_id).await {
         Ok(Some(_)) => {}
@@ -1601,11 +1629,13 @@ async fn group_permissions_replace(
     axum::extract::Path((org_id, group_id)): axum::extract::Path<(String, String)>,
     mut request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Ok(group_id) = parse_uuid(&group_id) else {
-        return parse_uuid(&group_id).unwrap_err();
+    let group_id = match parse_uuid(&group_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) = require_permission(
@@ -1665,12 +1695,14 @@ async fn tokens_list(
     axum::extract::Path(org_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
-    let Ok((limit, offset)) = pagination_from(&query_pairs(&request)) else {
-        return pagination_from(&query_pairs(&request)).unwrap_err();
+    let (limit, offset) = match pagination_from(&query_pairs(&request)) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     match auth::visible_tokens_for_principal(&state.db, &principal, org_id).await {
         Ok(auth::TokenManagementResult::Ok(rows)) => {
@@ -1693,8 +1725,9 @@ async fn tokens_create(
     axum::extract::Path(org_id): axum::extract::Path<String>,
     mut request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     let user_id = match require_user(&principal) {
@@ -1777,8 +1810,9 @@ async fn tokens_get(
     axum::extract::Path(token_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(token_id) = parse_uuid(&token_id) else {
-        return parse_uuid(&token_id).unwrap_err();
+    let token_id = match parse_uuid(&token_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     let row = match auth::get_api_token_with_owner(&state.db, token_id).await {
@@ -1803,8 +1837,9 @@ async fn tokens_rotate(
     axum::extract::Path(token_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(token_id) = parse_uuid(&token_id) else {
-        return parse_uuid(&token_id).unwrap_err();
+    let token_id = match parse_uuid(&token_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     let token = match auth::get_api_token_by_id(&state.db, token_id).await {
@@ -1853,11 +1888,13 @@ async fn tokens_revoke(
     axum::extract::Path((org_id, token_id)): axum::extract::Path<(String, String)>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Ok(token_id) = parse_uuid(&token_id) else {
-        return parse_uuid(&token_id).unwrap_err();
+    let token_id = match parse_uuid(&token_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     let token = match auth::get_api_token_by_id(&state.db, token_id).await {
@@ -1917,8 +1954,9 @@ async fn scan_policies_upsert(
     axum::extract::Path(org_id): axum::extract::Path<String>,
     mut request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) =
@@ -1983,8 +2021,9 @@ async fn quota_get(
     axum::extract::Path(org_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) =
@@ -2004,8 +2043,9 @@ async fn quota_set(
     axum::extract::Path(org_id): axum::extract::Path<String>,
     mut request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(org_id) = parse_uuid(&org_id) else {
-        return parse_uuid(&org_id).unwrap_err();
+    let org_id = match parse_uuid(&org_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if let Err(response) =
@@ -2065,8 +2105,9 @@ async fn repo_detail(
     axum::extract::Path(repo_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(repo_id) = parse_uuid(&repo_id) else {
-        return parse_uuid(&repo_id).unwrap_err();
+    let repo_id = match parse_uuid(&repo_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     let repo = match require_repository(&state, &principal, repo_id, types::Action::Read).await {
@@ -2089,12 +2130,14 @@ async fn repo_packages(
     axum::extract::Path(repo_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(repo_id) = parse_uuid(&repo_id) else {
-        return parse_uuid(&repo_id).unwrap_err();
+    let repo_id = match parse_uuid(&repo_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
-    let Ok((limit, offset)) = pagination_from(&query_pairs(&request)) else {
-        return pagination_from(&query_pairs(&request)).unwrap_err();
+    let (limit, offset) = match pagination_from(&query_pairs(&request)) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let repo = match require_repository(&state, &principal, repo_id, types::Action::Read).await {
         Ok(repo) => repo,
@@ -2120,17 +2163,21 @@ async fn repo_packages(
     }
 }
 
+// DTO closures return pre-rendered Response errors by design (see top of file).
+#[allow(clippy::result_large_err)]
 async fn repo_artifacts(
     State(state): State<AppState>,
     axum::extract::Path(repo_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(repo_id) = parse_uuid(&repo_id) else {
-        return parse_uuid(&repo_id).unwrap_err();
+    let repo_id = match parse_uuid(&repo_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
-    let Ok((limit, offset)) = pagination_from(&query_pairs(&request)) else {
-        return pagination_from(&query_pairs(&request)).unwrap_err();
+    let (limit, offset) = match pagination_from(&query_pairs(&request)) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let repo = match require_repository(&state, &principal, repo_id, types::Action::Read).await {
         Ok(repo) => repo,
@@ -2144,10 +2191,10 @@ async fn repo_artifacts(
         Ok(rows) => {
             let dtos_result: Result<Vec<serde_json::Value>, Response> = rows
                 .iter()
-                .map(|row| -> Result<serde_json::Value, Response> {
+                .map(|row| {
                     Ok(json!({
                         "id": row.id,
-                        "digest": contracts::V1Digest::try_from(row.digest.clone()).map_err(|e| internal(e))?,
+                        "digest": contracts::V1Digest::try_from(row.digest.clone()).map_err(internal)?,
                         "name": row.name, "version": row.version,
                         "state": bridge::wire_artifact_state(row.state),
                         "policyDecision": row.policy_decision.as_ref().and_then(|v| contracts::V1JsonObject::try_from(v.clone()).ok()),
@@ -2165,13 +2212,15 @@ async fn repo_artifacts(
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn repo_assets(
     State(state): State<AppState>,
     axum::extract::Path(repo_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(repo_id) = parse_uuid(&repo_id) else {
-        return parse_uuid(&repo_id).unwrap_err();
+    let repo_id = match parse_uuid(&repo_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     let query: contracts::V1AssetListQuery =
@@ -2198,12 +2247,12 @@ async fn repo_assets(
         Ok((assets, total)) => {
             let dtos_result: Result<Vec<serde_json::Value>, Response> = assets
                 .iter()
-                .map(|asset| -> Result<serde_json::Value, Response> {
+                .map(|asset| {
                     Ok(json!({
                         "id": asset.id, "orgId": asset.org_id, "repositoryId": asset.repository_id,
                         "packageId": asset.package_id, "packageVersionId": asset.package_version_id,
                         "blobRefId": asset.blob_ref_id,
-                        "digest": contracts::V1Digest::try_from(asset.digest.clone()).map_err(|e| internal(e))?,
+                        "digest": contracts::V1Digest::try_from(asset.digest.clone()).map_err(internal)?,
                         "role": asset.role, "scope": asset.scope, "path": asset.path,
                         "mediaType": asset.media_type, "sizeBytes": asset.size_bytes,
                         "metadata": asset.metadata,
@@ -2227,8 +2276,9 @@ async fn repo_upstreams_add(
     axum::extract::Path(repo_id): axum::extract::Path<String>,
     mut request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(repo_id) = parse_uuid(&repo_id) else {
-        return parse_uuid(&repo_id).unwrap_err();
+    let repo_id = match parse_uuid(&repo_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     let repo = match require_repository(&state, &principal, repo_id, types::Action::Admin).await {
@@ -2278,8 +2328,9 @@ async fn repo_members_add(
     axum::extract::Path(repo_id): axum::extract::Path<String>,
     mut request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(repo_id) = parse_uuid(&repo_id) else {
-        return parse_uuid(&repo_id).unwrap_err();
+    let repo_id = match parse_uuid(&repo_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     let repo = match require_repository(&state, &principal, repo_id, types::Action::Admin).await {
@@ -2320,7 +2371,7 @@ async fn repo_members_add(
         visibility: Some(bridge::wire_visibility(member.visibility)),
         ..types::ResourceRef::system()
     };
-    if let Err(response) =
+    if let Err(_response) =
         require_action(&state, &principal, types::Action::Read, &member_resource).await
     {
         return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "member repository not found");
@@ -2377,8 +2428,9 @@ async fn repo_retention_apply(
     axum::extract::Path(repo_id): axum::extract::Path<String>,
     mut request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(repo_id) = parse_uuid(&repo_id) else {
-        return parse_uuid(&repo_id).unwrap_err();
+    let repo_id = match parse_uuid(&repo_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     let repo = match require_repository(&state, &principal, repo_id, types::Action::Read).await {
@@ -2438,12 +2490,14 @@ async fn package_versions(
     axum::extract::Path(package_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(package_id) = parse_uuid(&package_id) else {
-        return parse_uuid(&package_id).unwrap_err();
+    let package_id = match parse_uuid(&package_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
-    let Ok((limit, offset)) = pagination_from(&query_pairs(&request)) else {
-        return pagination_from(&query_pairs(&request)).unwrap_err();
+    let (limit, offset) = match pagination_from(&query_pairs(&request)) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let row = match bridge::get_package_with_repository(&state.db, package_id).await {
         Ok(Some(row)) => row,
@@ -2486,13 +2540,15 @@ async fn package_versions(
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn package_version_detail(
     State(state): State<AppState>,
     axum::extract::Path((package_id, version)): axum::extract::Path<(String, String)>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(package_id) = parse_uuid(&package_id) else {
-        return parse_uuid(&package_id).unwrap_err();
+    let package_id = match parse_uuid(&package_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     let row = match bridge::get_package_with_repository(&state.db, package_id).await {
@@ -2538,7 +2594,7 @@ async fn package_version_detail(
                 "id": asset.id, "orgId": asset.org_id, "repositoryId": asset.repository_id,
                 "packageId": asset.package_id, "packageVersionId": asset.package_version_id,
                 "blobRefId": asset.blob_ref_id,
-                "digest": contracts::V1Digest::try_from(asset.digest.clone()).map_err(|e| internal(e))?,
+                "digest": contracts::V1Digest::try_from(asset.digest.clone()).map_err(internal)?,
                 "role": asset.role, "scope": asset.scope, "path": asset.path,
                 "mediaType": asset.media_type, "sizeBytes": asset.size_bytes,
                 "metadata": asset.metadata,
@@ -2570,8 +2626,9 @@ async fn artifact_findings(
     axum::extract::Path(artifact_id): axum::extract::Path<String>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let Ok(artifact_id) = parse_uuid(&artifact_id) else {
-        return parse_uuid(&artifact_id).unwrap_err();
+    let artifact_id = match parse_uuid(&artifact_id) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let principal = principal_of(&request);
     if principal.is_anonymous() {

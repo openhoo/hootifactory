@@ -425,14 +425,11 @@ async fn process_scan_inner(
         manifest_reference_count = refs.unwrap_or(0);
     }
 
-    let (scanned_byte_payload, findings_len) = {
-        let shared = state
-            .shared
-            .lock()
-            .map(|s| (s.scanned_byte_payload, s.findings.len()))
-            .unwrap_or((false, 0));
-        shared
-    };
+    let (scanned_byte_payload, findings_len) = state
+        .shared
+        .lock()
+        .map(|s| (s.scanned_byte_payload, s.findings.len()))
+        .unwrap_or((false, 0));
     if !scanned_byte_payload && collected.deps.is_empty() && findings_len == 0 {
         if is_deleted_package_version(ctx, repo.id, art.name.as_deref(), art.version.as_deref())
             .await?

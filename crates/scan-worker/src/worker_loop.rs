@@ -24,6 +24,11 @@ use crate::worker_loop_sql as sql;
 /// still running.
 const DEFAULT_SCAN_DEADLINE_FRACTION: f64 = 0.9;
 
+/// Optional plugin hook extracting referenced digests from package metadata
+/// (`referencedDigests`).
+type ReferencedDigestsHook =
+    std::sync::Arc<dyn Fn(&serde_json::Value) -> Vec<String> + Send + Sync>;
+
 /// Backoff schedule for failed attempts (`markFailed`):
 /// `min(60_000ms, 1_000ms * 2**attempts)` — capped exponential.
 #[must_use]
@@ -85,7 +90,7 @@ impl ScanWorkerConfig {
             upload_reaper_batch_size: w.upload_reaper_batch_size.max(1) as i64,
             upload_reaper_interval_seconds: w.upload_reaper_interval_seconds,
             blob_gc_batch_size: w.blob_gc_batch_size.max(1) as i64,
-            blob_gc_grace_seconds: w.blob_gc_grace_seconds.max(0) as i64,
+            blob_gc_grace_seconds: w.blob_gc_grace_seconds as i64,
             blob_gc_interval_seconds: w.blob_gc_interval_seconds,
             scan_reclaim_interval_seconds: w.scan_reclaim_interval_seconds,
             scan_reclaim_timeout_seconds: w.scan_reclaim_timeout_seconds,
@@ -443,9 +448,7 @@ pub async fn apply_retention_policies(
             continue;
         };
         // Resolve the owning repository's module plugin for referencedDigests.
-        let extract: Option<
-            std::sync::Arc<dyn Fn(&serde_json::Value) -> Vec<String> + Send + Sync>,
-        > = (async {
+        let extract: Option<ReferencedDigestsHook> = (async {
             let module_row: Option<(String,)> =
                 sqlx::query_as("SELECT module_id FROM repositories WHERE id = $1")
                     .bind(repository_id)
@@ -467,7 +470,7 @@ pub async fn apply_retention_policies(
                 repository_id,
                 keep_last_n,
                 &digests_fn,
-                ctx.env.workers.blob_gc_grace_seconds.max(0) as i64,
+                ctx.env.workers.blob_gc_grace_seconds as i64,
             )
             .await
         };
@@ -551,7 +554,7 @@ pub async fn process_claimed_intent(
             Some(ms) if ms > 0 => {
                 tokio::time::timeout(std::time::Duration::from_millis(ms), scanning)
                     .await
-                    .unwrap_or_else(|_| Err(crate::WorkerError(deadline_message)))
+                    .unwrap_or(Err(crate::WorkerError(deadline_message)))
             }
             _ => scanning.await,
         }

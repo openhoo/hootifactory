@@ -102,7 +102,6 @@ pub async fn register(
         }
     };
 
-    let ip = crate::request_ip::client_ip(&state.env, None, None);
     let throttle = match crate::routes::auth_throttle::consume_registration_attempt(
         &state,
         &body.username,

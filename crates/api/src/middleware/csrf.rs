@@ -86,11 +86,7 @@ pub fn origin_of(raw: &str) -> Option<String> {
     if lowered_host.is_empty() {
         return None;
     }
-    if lowered_host.contains(':') || lowered_host == authority.to_ascii_lowercase() {
-        Some(format!("{}://{}", scheme.to_ascii_lowercase(), lowered_host))
-    } else {
-        Some(format!("{}://{}", scheme.to_ascii_lowercase(), lowered_host))
-    }
+    Some(format!("{}://{}", scheme.to_ascii_lowercase(), lowered_host))
 }
 
 /// The trusted-origin set for a request (`buildTrustedOrigins` +
@@ -344,6 +340,6 @@ mod tests {
         assert_eq!(origin_of("http://h:80/x").as_deref(), Some("http://h"));
         assert_eq!(origin_of("https://h:8443/x").as_deref(), Some("https://h:8443"));
         assert_eq!(origin_of("https://user:pw@h/").as_deref(), Some("https://h"));
-        assert_eq!(origin_of("not-a-url").is_none(), true);
+        assert!(origin_of("not-a-url").is_none());
     }
 }

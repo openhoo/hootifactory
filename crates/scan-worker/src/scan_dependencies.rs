@@ -49,18 +49,17 @@ pub async fn collect_package_dependencies(target: DependencyTargetInput<'_>) -> 
 
         if let (Some(name), Some(version)) = (target.artifact_name, target.artifact_version) {
             let graph = target.module.scan_provider().and_then(|p| p.dependency_graph.clone());
-            if let Some(graph) = graph {
-                if let Some(metadata) =
+            if let Some(graph) = graph
+                && let Some(metadata) =
                     load_package_version_metadata(&target.db, target.repository_id, name, version)
                         .await?
-                {
-                    let result = graph(&DependencyScanInput { metadata });
-                    collected.deps = result.deps.into_iter().collect();
-                    collected.osv_ecosystem = result
-                        .osv_ecosystem
-                        .map_or_else(|| default_ecosystem.to_owned(), str::to_owned);
-                    collected.purl_type = result.purl_type.map(str::to_owned);
-                }
+            {
+                let result = graph(&DependencyScanInput { metadata });
+                collected.deps = result.deps.into_iter().collect();
+                collected.osv_ecosystem = result
+                    .osv_ecosystem
+                    .map_or_else(|| default_ecosystem.to_owned(), str::to_owned);
+                collected.purl_type = result.purl_type.map(str::to_owned);
             }
         }
 
@@ -107,8 +106,6 @@ async fn load_package_version_metadata(
     }))
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

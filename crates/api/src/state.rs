@@ -13,7 +13,6 @@ use queue::Queue;
 use registry::RegistryPluginRegistry;
 use registry::UploadLimits;
 use registry_platform::PlatformServices;
-use registry_platform::runtime::request_context::PlatformServices as _PS;
 use storage::BlobStore;
 
 use crate::middleware::admission::RegistryWriteAdmission;

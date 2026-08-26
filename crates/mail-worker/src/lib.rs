@@ -198,7 +198,6 @@ async fn healthz(
 }
 
 /// Router serving `GET /worker/healthz` (bound on 127.0.0.1, TS parity).
-#[must_use]
 pub fn health_router(readiness: Readiness) -> axum::Router {
     axum::Router::new().route("/worker/healthz", axum::routing::get(healthz)).with_state(readiness)
 }

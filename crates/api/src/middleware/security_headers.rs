@@ -98,7 +98,6 @@ fn header_name(name: &str) -> Option<HeaderName> {
 
 /// Apply the computed headers onto a response builder's header map, keeping an
 /// existing `immutable` cache-control intact (`isImmutableCacheControl` skip).
-#[must_use]
 pub fn apply_security_headers(
     headers: &mut axum::http::HeaderMap,
     computed: &[(&'static str, String)],

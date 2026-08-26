@@ -77,7 +77,7 @@ async fn seed_outbox_row(
     )
     .bind(org_id.0)
     .bind(repo_id.0)
-    .bind(format!("sha256:{}", format!("{tag:0<64}")))
+    .bind(format!("sha256:{tag:0<64}"))
     .bind(format!("pkg-{tag}"))
     .fetch_one(pool)
     .await

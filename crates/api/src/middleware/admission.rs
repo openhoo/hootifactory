@@ -67,6 +67,7 @@ impl RegistryWriteAdmission {
 /// RAII guard returned by [`RegistryWriteAdmission::try_acquire`]; drops the
 /// reservation when it leaves scope (including across `?`/panics in tests).
 #[must_use = "dropping the permit early releases the reserved budget"]
+#[derive(Debug)]
 pub struct AdmissionPermit<'a> {
     admission: &'a RegistryWriteAdmission,
     released: bool,
@@ -109,7 +110,6 @@ pub enum AdmissionVerdict {
 /// header value.
 pub fn try_admit<'a>(
     admission: &'a RegistryWriteAdmission,
-    method: &str,
     content_length: Option<&str>,
 ) -> Result<Option<AdmissionPermit<'a>>, AdmissionVerdict> {
     let Some(parsed) = parse_content_length(content_length).ok() else {
@@ -169,6 +169,7 @@ pub async fn enforce_registry_write_admission(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::test_support::empty_registry;
 
@@ -229,9 +230,9 @@ mod tests {
     #[test]
     fn unknown_content_length_passes_invalid_marker_through_verdict_path() {
         let admission = RegistryWriteAdmission::new(100);
-        let verdict = try_admit(&admission, "POST", Some("garbage"));
+        let verdict = try_admit(&admission, Some("garbage"));
         assert_eq!(verdict.err(), Some(AdmissionVerdict::PassInvalidLength));
-        let ok = try_admit(&admission, "POST", Some("50")).expect("fits");
+        let ok = try_admit(&admission, Some("50")).expect("fits");
         assert_eq!(admission.current_bytes(), 50);
         drop(ok);
     }
@@ -239,7 +240,7 @@ mod tests {
     #[test]
     fn unknown_length_reserves_the_full_budget() {
         let admission = RegistryWriteAdmission::new(100);
-        let permit = try_admit(&admission, "POST", None).expect("empty budget accepts");
+        let permit = try_admit(&admission, None).expect("empty budget accepts");
         assert_eq!(admission.current_bytes(), 100);
         drop(permit);
         assert_eq!(admission.current_bytes(), 0);

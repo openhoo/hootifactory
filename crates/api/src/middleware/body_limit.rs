@@ -25,24 +25,28 @@ pub enum BodyLimitVerdict {
     TooLarge,
 }
 
+/// Marker error for a present-but-invalid `Content-Length` header value
+/// (non-digit or empty after trimming).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidContentLength;
+
 /// Parse a raw `Content-Length` header (`parseContentLength`): digits only.
 /// The safe-integer bound comes free on 64-bit targets where `u64` parses
 /// exactly like JS numbers for realistic header values.
-#[must_use]
-pub fn parse_content_length(value: Option<&str>) -> Result<Option<u64>, ()> {
+pub fn parse_content_length(value: Option<&str>) -> Result<Option<u64>, InvalidContentLength> {
     let Some(value) = value else { return Ok(None) };
     let trimmed = value.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(());
+        return Err(InvalidContentLength);
     }
-    trimmed.parse::<u64>().map(Some).map_err(|_| ())
+    trimmed.parse::<u64>().map(Some).map_err(|_| InvalidContentLength)
 }
 
 /// The pure decision for the declared content length against the upload budget.
 #[must_use]
 pub fn body_limit_verdict(max_upload_bytes: u64, content_length: Option<&str>) -> BodyLimitVerdict {
     match parse_content_length(content_length) {
-        Err(()) => BodyLimitVerdict::InvalidLength,
+        Err(InvalidContentLength) => BodyLimitVerdict::InvalidLength,
         Ok(None) => BodyLimitVerdict::Allow,
         Ok(Some(len)) if len > max_upload_bytes => BodyLimitVerdict::TooLarge,
         Ok(Some(_)) => BodyLimitVerdict::Allow,
@@ -119,10 +123,10 @@ mod tests {
         assert_eq!(parse_content_length(Some("42")), Ok(Some(42)));
         assert_eq!(parse_content_length(Some(" 7 ")), Ok(Some(7)));
         assert_eq!(parse_content_length(None), Ok(None));
-        assert_eq!(parse_content_length(Some("")), Err(()));
-        assert_eq!(parse_content_length(Some("4x2")), Err(()));
-        assert_eq!(parse_content_length(Some("-1")), Err(()));
-        assert_eq!(parse_content_length(Some("1.5")), Err(()));
+        assert_eq!(parse_content_length(Some("")), Err(InvalidContentLength));
+        assert_eq!(parse_content_length(Some("4x2")), Err(InvalidContentLength));
+        assert_eq!(parse_content_length(Some("-1")), Err(InvalidContentLength));
+        assert_eq!(parse_content_length(Some("1.5")), Err(InvalidContentLength));
     }
 
     #[test]

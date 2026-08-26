@@ -2,6 +2,7 @@
 //! `/healthz` with 200. Gated on `DATABASE_URL` (state wiring needs a real
 //! pool + queue); skipped otherwise. Contract: ARCHITECTURE-RUST.md §3 "Health".
 
+#![allow(clippy::expect_used)]
 use std::sync::Arc;
 use std::time::Duration;
 

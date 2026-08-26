@@ -19,6 +19,9 @@ pub fn oidc_config(state: &AppState) -> Option<auth::oidc::OidcProviderConfig> {
 
 /// The request path+query rebased onto `APP_PUBLIC_URL` (`browserFacingUrl`).
 #[must_use]
+// APP_PUBLIC_URL is env-validated, so the fallback arm is defensive only;
+// the literal always parses and the expect cannot fire.
+#[allow(clippy::expect_used)]
 pub fn browser_facing_url(state: &AppState, request: &axum::http::Uri) -> url::Url {
     let pq = request.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let base = format!("{}/", state.env.api.app_public_url.trim_end_matches('/'));

@@ -71,8 +71,7 @@ pub async fn run() -> Result<(), String> {
 
     // 9. Throttle-bucket sweep interval (aborted on shutdown).
     let sweep_state = state.clone();
-    let sweep_seconds =
-        u64::try_from(state.env.auth.throttle_sweep_interval_seconds).unwrap_or(600);
+    let sweep_seconds = state.env.auth.throttle_sweep_interval_seconds;
     let sweep_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(sweep_seconds));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -96,7 +95,6 @@ pub async fn run() -> Result<(), String> {
 /// registry catch-all fallback. Axum applies layers last-added-first, so the
 /// frozen request order security-headers → telemetry → body-limit →
 /// authenticate → csrf → admission is registered in reverse.
-#[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn build_router(state: &crate::AppState) -> axum::Router<()> {
     use axum::middleware;

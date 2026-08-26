@@ -55,6 +55,12 @@ impl std::fmt::Debug for CompressedResponseCache {
     }
 }
 
+impl Default for CompressedResponseCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CompressedResponseCache {
     #[must_use]
     pub fn new() -> Self {
@@ -159,6 +165,7 @@ fn gzip_bytes(raw: &[u8]) -> Result<Vec<u8>, std::io::Error> {
 
 /// Try to compress a registry response (`compressRegistryResponse`). Returns
 /// the original response untouched for HEAD/non-200/no-etag/too-large bodies.
+#[allow(clippy::too_many_arguments)]
 pub async fn compress_registry_response(
     method: &axum::http::Method,
     status: axum::http::StatusCode,
@@ -229,15 +236,15 @@ pub async fn compress_registry_response(
                 // content-length.
                 Ok(Ok(gz)) => {
                     let _ = gz;
-                    return build_response(status, headers, Bytes::from(body));
+                    return build_response(status, headers, body);
                 }
                 Ok(Err(err)) => {
                     tracing::warn!(error = %err, "registry response gzip failed");
-                    return build_response(status, headers, Bytes::from(body));
+                    return build_response(status, headers, body);
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "registry response gzip task panicked");
-                    return build_response(status, headers, Bytes::from(body));
+                    return build_response(status, headers, body);
                 }
             }
         }

@@ -25,6 +25,7 @@ pub struct AuthThrottleBucket {
 
 /// Shared throttle outcome (`SharedBucket` in the TS): optional retry-after
 /// seconds plus the consumed bucket snapshot.
+#[derive(Debug)]
 pub struct SharedBucket {
     /// Retry-after seconds when the bucket is throttled.
     pub throttled: Option<i64>,
@@ -194,6 +195,7 @@ pub async fn clear_login_failure_attempt(state: &AppState, username: &str, ip: &
 /// Password verification wrapped with the login throttle
 /// (`authenticateUserPasswordWithThrottle`). Throttled attempts are rejected
 /// BEFORE argon2 runs so the budget caps guesses, not responses.
+#[derive(Debug)]
 pub enum ThrottledPasswordAuthResult {
     Authenticated(Principal),
     Invalid { failure: AuthThrottleBucket },

@@ -15,6 +15,9 @@ fn validation_response(message: &str, issues: serde_json::Value) -> Response {
 
 /// Deserialize a JSON value into a strict contract type; failures render the
 /// auth-style envelope `{ error, issues }` (`validateInput`).
+// Rejections render a full axum Response by design; boxing would add an
+// allocation per rejected request without changing behavior.
+#[allow(clippy::result_large_err)]
 pub fn validate_input<T: DeserializeOwned>(
     value: serde_json::Value,
     message: &str,
@@ -69,6 +72,7 @@ pub async fn validate_json_body<T: DeserializeOwned>(
 /// Validate query-string pairs against a contract type (`validateV1(c,
 /// schema, c.req.query())`). Numeric strings are accepted by the contract
 /// types themselves (z.coerce parity).
+#[allow(clippy::result_large_err)]
 pub fn validate_query<T: DeserializeOwned>(
     query_pairs: &[(String, String)],
     message: &str,

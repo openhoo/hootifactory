@@ -107,12 +107,13 @@ pub async fn persist_scan_result(
             .await
             .map_err(|e| db_err("findings delete", e))?;
         for finding in results {
-            sql_query(format!(
+            sql_query(
                 "INSERT INTO findings \
                      (scan_id, artifact_id, \"type\", vuln_id, aliases, purl, package_name, \
                       package_version, severity, cvss_score, fixed_version, title, description, data) \
                  VALUES ($1, $2, $3::finding_type, $4, $5, $6, $7, $8, $9::severity, $10, $11, $12, $13, $14)"
-            ))
+                    .to_owned(),
+            )
             .bind(scan_id)
             .bind(artifact_id)
             .bind(finding.r#type.as_str())

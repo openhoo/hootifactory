@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use hooti_core::HttpError;
 use types::Principal;
 
@@ -197,10 +197,10 @@ pub fn read_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<String
         let value = value.to_str().ok()?;
         for pair in value.split(';') {
             let pair = pair.trim();
-            if let Some((key, val)) = pair.split_once('=') {
-                if key.trim() == name {
-                    return Some(val.trim().to_owned());
-                }
+            if let Some((key, val)) = pair.split_once('=')
+                && key.trim() == name
+            {
+                return Some(val.trim().to_owned());
             }
         }
     }
@@ -436,13 +436,12 @@ pub async fn authenticate(
 ) -> Result<Response, ApiError> {
     let headers = request.headers().clone();
     let path = request.uri().path().to_owned();
-    let context = authenticate_inner(&state, &headers, &path).await.map_err(|err| {
+    let context = authenticate_inner(&state, &headers, &path).await.inspect_err(|_err| {
         tracing::warn!(
             method = %request.method(),
             path = request.uri().path(),
             "authentication failed"
         );
-        err
     })?;
     if context.registry_auth_failure.is_some() {
         request.extensions_mut().insert(context.registry_auth_failure);
