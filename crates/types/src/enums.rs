@@ -237,6 +237,8 @@ pub const AUTH_EMAIL_TOKEN_PURPOSES: &[AuthEmailTokenPurpose] = AuthEmailTokenPu
 /// `EMAIL_TEMPLATES`
 pub const EMAIL_TEMPLATES: &[EmailTemplate] = AuthEmailTokenPurpose::ALL;
 
+pub(crate) use wire_enum;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,5 +357,3 @@ mod tests {
         Ok(())
     }
 }
-
-pub(crate) use wire_enum;
