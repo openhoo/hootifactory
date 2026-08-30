@@ -497,6 +497,10 @@ fn query_param(query: Option<&str>, name: &str) -> Option<String> {
 /// Handle `PUT /packages/:vendor/:package` (`handleComposerUpload`): a zip
 /// body plus `?version=` (or the archive's `composer.json` version field).
 /// Returns the rendered HTTP response.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear upload transaction keeps protocol ordering auditable"
+)]
 pub async fn handle_composer_upload(
     mut req: RegistryRequest,
     ctx: &RequestCtx,

@@ -8,15 +8,14 @@ One service that replaces JFrog Artifactory + Harbor + a standalone supply-chain
 
 [![CI](https://github.com/openhoo/hootifactory/actions/workflows/ci.yml/badge.svg)](https://github.com/openhoo/hootifactory/actions/workflows/ci.yml)
 ![Formats](https://img.shields.io/badge/formats-37-6aa84f)
-![Runtime](https://img.shields.io/badge/runtime-Bun%20%E2%89%A5%201.3-black)
-![Language](https://img.shields.io/badge/TypeScript-strict-3178c6)
+![Runtime](https://img.shields.io/badge/runtime-Rust%20%C2%B7%20Axum-orange)
 ![Tests](https://img.shields.io/badge/tested-unit%20%C2%B7%20integration%20%C2%B7%20real--client%20e2e-blueviolet)
 
 </div>
 
 ---
 
-Hootifactory is a single Bun/TypeScript service that gives your team a private home for **every** kind of build artifact — npm packages, Docker/OCI images, Python wheels, Helm charts, Cargo crates, Maven/Ivy/P2 artifacts, Debian/RPM/Alpine/Arch packages, Terraform modules/providers, Nix binary-cache objects, Git LFS blobs, and many more — behind one auth model, one storage layer, and one scanning pipeline. Point your existing `npm` / `docker` / `pip` / `cargo` / `helm` / `mvn` CLIs at it; no custom client required.
+Hootifactory is a single Rust service that gives your team a private home for **every** kind of build artifact — npm packages, Docker/OCI images, Python wheels, Helm charts, Cargo crates, Maven/Ivy/P2 artifacts, Debian/RPM/Alpine/Arch packages, Terraform modules/providers, Nix binary-cache objects, Git LFS blobs, and many more — behind one auth model, one storage layer, and one scanning pipeline. Point your existing `npm` / `docker` / `pip` / `cargo` / `helm` / `mvn` CLIs at it; no custom client required.
 
 ```bash
 # The whole stack — API, web UI, workers, Postgres, MinIO — in one command:
@@ -52,7 +51,7 @@ docker compose --profile app up --build
 
 ## Supported formats
 
-The source of truth is [`REGISTRY_PLUGIN_MANIFEST`](packages/registry-runtime/src/manifest.ts), which currently registers 37 concrete built-in registry plugins. All built-ins support **hosted** repositories. **Virtual** repositories are available for every built-in except Git LFS today. **Proxy** (pull-through cache) is implemented where the adapter exposes `proxyIngest`: npm, Generic/raw, Conda, Puppet Forge, and Chef Supermarket.
+The source of truth is [`REGISTRY_PLUGIN_MANIFEST`](crates/registry-runtime/src/lib.rs), which currently registers 37 concrete built-in registry plugins. All built-ins support **hosted** repositories. **Virtual** repositories are available for every built-in except Git LFS today. **Proxy** (pull-through cache) is implemented where the adapter exposes `proxyIngest`: npm, Generic/raw, Conda, Puppet Forge, and Chef Supermarket.
 
 Docker, OCI artifacts, and Helm all share the OCI Distribution `/v2/` endpoint (the `docker` plugin, aliased as `oci`/`helm`). Other aliases are module ids too: `rpm` -> `yum`/`dnf`, `ansible` -> `galaxy`, `gitlfs` -> `lfs`, `generic` -> `raw`, `alpine` -> `apk`, `arch` -> `pacman`, `puppet` -> `forge`, and `chef` -> `supermarket`.
 
@@ -107,42 +106,28 @@ cp .env.example .env
 docker compose --profile app up --build
 ```
 
-This builds the single Hootifactory image and starts the **API + web UI** (`:3000`), the **scan** and **mail** workers, **Postgres**, **MinIO**, and **Mailpit** (mail catcher, UI on `:8025`). The `app` profile runs `NODE_ENV=development` with demo credentials on purpose.
+This builds the single Hootifactory image and starts the **API + web UI** (`:3000`), the **scan** and **mail** workers, **Postgres**, **MinIO**, and **Mailpit** (mail catcher, UI on `:8025`). The stack intentionally runs with well-known demo credentials.
 
-> ⚠️ **The compose stack is a localhost demo, not a deployment.** Ports bind to `127.0.0.1`, credentials are well-known dev defaults, and scanning runs heuristic-only. For production, run the image with `NODE_ENV=production` and real secrets — see [Deployment](#deployment).
+> ⚠️ **The compose stack is a localhost demo, not a deployment.** Ports bind to `127.0.0.1`, credentials are well-known dev defaults, and scanning runs heuristic-only. For production, provide real secrets — see [Deployment](#deployment).
 
 ### Option B — local dev (hot reload)
 
 ```bash
-bun install
 cp .env.example .env
 
-bun run compose:up        # Postgres + MinIO + Mailpit (infra only)
-bun run db:migrate
-bun run db:seed           # creates a demo org + owner (dev: admin / admin); prints an owner token
+docker compose up -d postgres minio minio-setup mailpit
+                          # Postgres + MinIO + Mailpit (infra only)
+cargo run -p hooti-migrate # apply database migrations
+cargo run -p xtask -- seed # creates demo org + owner; configurable with SEED_*
 
-bun run dev               # API on :3000
-bun run dev:web           # web UI on :5173 (proxies /v2, /api, /token → :3000)
-bun run dev:worker        # scan worker (optional; needs SCANNER_ENABLED=true)
-bun run dev:mail          # mail worker (Mailpit UI on :8025)
+cargo run -p hooti-api         # API + web UI on :3000
+cargo run -p hooti-scan-worker # scan worker (optional; needs SCANNER_ENABLED=true)
+cargo run -p hooti-mail-worker # mail worker (Mailpit UI on :8025)
 ```
-
-### Upgrading across the migration squash
-
-The migration chain was squashed into a single `0000` in June 2026 (pre-1.0). A
-database migrated on the old chain still carries the old `__drizzle_migrations`
-rows; `bun run db:migrate` detects this and refuses to run (re-applying the
-squashed `0000` against a live schema would fail mid-DDL). Two recovery paths:
-
-- **Dev databases**: drop and recreate the database, then `bun run db:migrate`.
-- **Keep the data**: verify the schema is fully migrated on the old chain, then
-  run `bun run db:baseline --yes` — it rewrites the recorded history to mark the
-  current chain as applied **without executing any DDL** — and `bun run
-  db:migrate` from then on applies only genuinely new migrations.
 
 ### First steps in the UI
 
-1. Open the web UI and sign in with the seeded owner (dev: `admin` / `admin`).
+1. Open the web UI and register your account.
 2. **Create a repository** — pick a format module (e.g. `npm`) and a name (e.g. `libs`).
 3. **Tokens → New token** — mint a scoped `hoot_…` API token. **Copy the secret once** (it's shown a single time).
 4. Use that token as `$TOKEN` in the snippets below.
@@ -151,7 +136,7 @@ squashed `0000` against a live schema would fail mid-DDL). Two recovery paths:
 
 The examples below assume a hosted repo `libs` in org `acme`, a base URL of `http://localhost:3000`, and a scoped API token in `$TOKEN`. Drop `--plain-http` / `--trusted-host` / `allowInsecureConnections` once your instance is served over HTTPS.
 
-This section documents the most common client workflows. The full built-in format set is listed above; newer adapters follow the same `/<mount>/<org>/<repo>/` repository shape, with protocol-specific routes owned by their `packages/registry-<format>` package.
+This section documents the most common client workflows. The full built-in format set is listed above; newer adapters follow the same `/<mount>/<org>/<repo>/` repository shape, with protocol-specific routes owned by modules under `crates/registries/src/formats/`.
 
 <details>
 <summary><b>npm</b> — <code>npm</code> / <code>yarn</code> / <code>pnpm</code></summary>
@@ -524,37 +509,32 @@ Publish via a multipart `PUT` to `/<app>` with a `manifest` JSON part (omitting 
 
 ## Architecture
 
-Hootifactory is a Bun/TypeScript monorepo where **every artifact format and every scanner is an independent workspace package** implementing a small SDK contract. The application core never names a concrete format or scanner — each is named in exactly one place: its runtime loader's static manifest.
+Hootifactory is a Rust workspace where **every artifact format and every scanner is an independent crate** behind a small trait contract. The application core never names a concrete format or scanner — each is named in exactly one place: its runtime loader's static manifest.
 
 ```
-apps/
-  api/          registry HTTP server + management API + web host (Bun + Hono)
-  scan-worker/  async scanning pipeline (durable Postgres outbox)
-  mail-worker/  transactional email (pg-boss queue)
-  web/          management UI (React 19 + Vite + Tailwind v4 + shadcn/ui)
-packages/
-  config/  types/  core/  db/  storage/  auth/  contracts/  queue/  observability/  scan-core/  email/
-  registry/              protocol-neutral registry plugin SDK (contract + helpers)
-  registry-platform/  agnostic platform use-cases, sliced: routing · runtime · repositories ·
+crates/
+  api/           registry HTTP server + management API + web host (Axum)
+  scan-worker/   async scanning pipeline (durable Postgres outbox)
+  mail-worker/   transactional email (durable Postgres queue)
+  web/           management UI (Askama SSR, embedded assets)
+  config/  types/  core/  db/  storage/  auth/  contracts/  queue/  observability/
+  scan-core/  email/
+  registry/              protocol-neutral registry plugin SDK (trait + helpers)
+  registry-platform/     agnostic platform use-cases, sliced: routing · runtime · repositories ·
                          content · inventory · packages · governance · assets
   registry-runtime/      static plugin manifest + config-driven loader
-  registry-{npm,oci,pypi,go,cargo,nuget,rubygems,composer,cran,maven,ivy,apt,p2,pub,swift,
-            chocolatey,cocoapods,winget,homebrew,hex,scoop,vagrant,rpm,ansible,gitlfs,
-            terraform,conan,conda,generic,alpine,nix,arch,hackage,puppet,chef,opam,
-            luarocks}          ← one package per built-in registry format
-  scanner/               scanner plugin SDK (ScannerPlugin contract + registry + runners)
-  scanner-runtime/       static scanner manifest + config-driven loader
-  scanner-{heuristic,grype,trivy,clamav,osv}    ← one package per scanner
-```
+  registries/            src/formats/<format>/ ← one module per built-in registry format
+  scanner/               scanner plugin SDK (ScannerPlugin trait + registry + runners)
+  scanners/              scanner engines + static manifest ← one module per scanner
 
 **The plugin model**
 
-- Two SDK packages define the contracts: `@hootifactory/registry` (the `RegistryPlugin` descriptor — `routes()`, `requiredPermission()`, `handle()`, plus optional virtual/proxy hooks) and `@hootifactory/scanner` (the `ScannerPlugin` interface). A concrete plugin's *only* `@hootifactory` dependency is its SDK.
-- Registry plugins are **declarative**: a plugin supplies a mount segment, capability flags (`contentAddressable`, `resumableUploads`, `proxyable`, `virtualizable`), route entries with agnostic flags (`searchable`, `metadataMergeable`, `serviceIndex`, …), a `(method, route) → permission` mapping, and optional `generateMetadata` / `mergeMetadata` / `search` / `proxyIngest`. The platform owns HTTP, routing, auth/RBAC, content-addressable storage, and scan execution.
-- Registration is a **static manifest** (`registry-runtime` / `scanner-runtime`) — the single place that imports concrete plugins — optionally narrowed at runtime by the `REGISTRY_PLUGINS` / `SCANNERS` operator allowlists. Aliases are module ids, not packages (`docker` -> `oci`/`helm`, `rpm` -> `yum`/`dnf`, `generic` -> `raw`, and so on).
-- **Adding a format = a new `registry-<fmt>` package + one manifest line.** No edit to the app core, the boundary checker, or any sibling plugin.
+- Two SDK crates define the contracts: `registry` (the `RegistryPlugin` trait — `routes()`, `required_permission()`, `handle()`, plus optional virtual/proxy hooks) and `scanner` (the `ScannerPlugin` trait). A concrete plugin never depends on application infrastructure.
+- Registry plugins are **declarative**: a plugin supplies a mount segment, capability flags, route entries with agnostic flags (`searchable`, `metadata_mergeable`, `service_index`, …), a `(method, route) → permission` mapping, and optional metadata/search/proxy hooks. The platform owns HTTP, routing, auth/RBAC, content-addressable storage, and scan execution.
+- Registration is a **static manifest** (`registry-runtime` / `scanners`) — the single place that imports concrete plugins — optionally narrowed at runtime by the `REGISTRY_PLUGINS` / `SCANNERS` operator allowlists. Aliases are module ids, not packages (`docker` -> `oci`/`helm`, `rpm` -> `yum`/`dnf`, `generic` -> `raw`, and so on).
+- **Adding a format = a new `registries` format module + one manifest line.** No edit to the app core, the boundary checker, or any sibling plugin.
 
-**Enforced boundaries.** `bun run check:boundaries` discovers plugin packages from the workspace and fails the build if any app or agnostic package imports a concrete format/scanner, re-acquires format-specific identity (e.g. hardcoded `/v2/` grammar or OCI-ish identifiers), or declares workspace dependencies that drift from what it imports. It also validates the `registry-platform` slice exports and API v1 contract usage. The boundary check is the source of truth for enforced module rules.
+**Enforced boundaries.** `cargo run -p xtask -- boundaries` discovers plugin crates from the workspace and fails the build if any app or agnostic crate imports a concrete format/scanner, re-acquires format-specific identity (e.g. hardcoded `/v2/` grammar or OCI-ish identifiers), or declares workspace dependencies that drift from what it imports. The boundary check is the source of truth for enforced module rules.
 
 ## Repositories: hosted, proxy, virtual
 
@@ -619,7 +599,7 @@ Liveness/readiness live outside the versioned namespace: `GET /healthz` (livenes
 
 ## Web UI
 
-A React 19 SPA (TanStack Router + Query, Tailwind v4, shadcn/ui) for self-service management: sign-in / registration / password reset / OIDC, an org switcher, a dashboard overview, repository list + detail (with the repo's base URL), and org-scoped API-token minting. In production the API serves the prebuilt SPA from `WEB_DIST` (single container); in dev it runs under Vite (`:5173`) proxying registry + API paths.
+An Axum + Askama server-rendered UI for self-service management: sign-in, registration, password reset, OIDC, organization switching, dashboard overview, repository creation and configuration, package/version/artifact browsing, token management, users, groups, permissions, quotas, and retention. CSS and theme JavaScript are embedded in the Rust binary; the API serves UI and registry traffic from one process in development and production.
 
 > Scan findings and the audit log are exposed via the **API**, not the web UI today.
 
@@ -647,9 +627,9 @@ All configuration is environment-driven and validated at startup — see [`.env.
 
 ## Deployment
 
-Hootifactory ships as a **single multi-stage Docker image**. The same image runs the API (default), the scan worker, or the mail worker — selected by overriding the container command. The API serves the prebuilt web UI from `WEB_DIST`, runs as a non-root user, and exposes a `/readyz` healthcheck.
+Hootifactory ships as a **single multi-stage Docker image**. The same image runs the API (default), the scan worker, the mail worker, or the one-shot migration runner — selected by overriding the container command. The API serves the management UI, runs as a non-root user, and exposes a `/readyz` healthcheck.
 
-For production, run the image with `NODE_ENV=production` (the image default) and provide real secrets — `SESSION_SECRET`, the `REGISTRY_JWT_*` keypair, S3 credentials, and a non-default `DATABASE_URL`. The config guard fails fast on dev defaults, so **do not** deploy the compose demo. Bootstrap the first org with `SEED_USER` / `SEED_PASS` set explicitly; production seed runs never print passwords or token secrets.
+For production, provide real secrets — `SESSION_SECRET`, the `REGISTRY_JWT_*` keypair, S3 credentials, and a non-default `DATABASE_URL`. The config guard fails fast on dev defaults, so **do not** deploy the compose demo. Bootstrap the first org with `SEED_USER` / `SEED_PASS` set explicitly; production seed runs never print passwords or token secrets.
 
 > Keep database dumps outside the repo tree (or encrypt them) — they can contain token, session, and password hashes even when no raw secrets are present.
 
@@ -658,26 +638,23 @@ For production, run the image with `NODE_ENV=production` (the image default) and
 A three-tier pyramid:
 
 ```bash
-bun run test             # unit — hermetic *.test.ts across every package (no DB/S3)
-bun run test:integration # service-backed *.integration.test.ts (real Postgres + MinIO)
-bun run test:all         # unit + integration
+cargo test --workspace   # unit tests across every crate; DB-gated integration suites
+                        # activate when DATABASE_URL points at a live Postgres
 
-bun run e2e:install      # one-time: Playwright chromium
-bun run test:e2e         # Playwright e2e — browser UI, proxy/virtual, scanning, governance
-bun run test:e2e:clients # real-client specs only — drives npm/docker/oras/pip/helm/go/cargo/
-                         # dotnet/gem/composer/mvn/apt/… through pinned Docker images
+cargo fmt --all --check                                # formatting gate
+cargo clippy --workspace --all-targets -- -D warnings  # lint gate
 ```
 
-**Docker is the integration boundary for external CLIs** — the real-client specs run actual package managers, and the optional scanner CLIs (Grype/Trivy/ClamAV) default to Docker images. Name service-backed tests `*.integration.test.ts` so the default unit pass stays fast and hermetic.
+**Docker is the integration boundary for external CLIs** — the optional scanner engines (Grype/Trivy/ClamAV) run pinned Docker images, and service-backed integration tests live in `crates/<crate>/tests/`, enabled by the presence of `DATABASE_URL`.
 
-**CI gate** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) — a single aggregating `PR gate` status check fans out to five jobs: **commit-lint** (Conventional Commits on every commit + the PR title), **lint** (`biome check`), **typecheck** (`tsc --noEmit`), **architecture** (`check:boundaries`), and **coverage** (a per-package line-coverage floor — every package must hit 80% on its own `src/`, never lowered).
+**CI gate** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) — a single aggregating `PR gate` status check fans out to five jobs: **commit-lint** (Conventional Commits on every commit + the PR title), **fmt** (`cargo fmt --all --check`), **clippy** (`cargo clippy --workspace --all-targets -- -D warnings`), **test** (`cargo test --workspace`, with a Postgres service container enabling the DB-gated integration suites), and **architecture** (`cargo run -p xtask -- boundaries`).
 
 ## Contributing
 
-- **Runtime:** Bun `≥ 1.3` (CI pins `1.3.14`). No npm/yarn — the workspace is Bun-native.
+- **Runtime:** Rust stable ≥ 1.95 (Axum, sqlx, tokio).
 - **Commits:** Conventional Commits (the squash subject = the PR title; both are linted).
-- **Before pushing:** `bun run lint`, `bun run typecheck`, `bun run check:boundaries`, `bun run test`.
-- **Adding a format or scanner:** create a `registry-<fmt>` / `scanner-<name>` package depending only on its SDK, implement the plugin contract, and add one entry to the runtime manifest — the boundary check enforces the rest.
+- **Before pushing:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo run -p xtask -- boundaries`, `cargo test --workspace`.
+- **Adding a format or scanner:** add a `registries` format module or a `scanners` engine implementing its SDK trait (`RegistryPlugin` / `ScannerPlugin`), and add one entry to the static runtime manifest — the boundary check enforces the rest.
 
 ## License
 

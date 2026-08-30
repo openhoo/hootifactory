@@ -3,13 +3,9 @@
 //! Port of `packages/registry-runtime/src/loader.ts` with two documented
 //! deviations:
 //!
-//! 1. The TypeScript loader statically imports every format adapter into
-//!    `REGISTRY_PLUGIN_MANIFEST`; here the manifest is plain data
-//!    ([`PluginEntry`]) supplied by the caller
-//!    (`registries::manifest::builtin()`), keeping this crate free of
-//!    concrete formats. Plugin instances are built lazily via
-//!    [`PluginEntry::build`] — at most once per entry per call — so
-//!    allowlisting never constructs unused adapters.
+//! 1. The manifest remains plain [`PluginEntry`] data. Plugin instances are
+//!    built lazily — at most once per entry per call — so allowlisting never
+//!    constructs unused adapters.
 //! 2. A manifest declaring the same module id twice (primary or alias) is a
 //!    hard [`DuplicateModuleId`] error instead of the TS suite's test-only
 //!    "unique module ids" canary; the check runs before any mutation.

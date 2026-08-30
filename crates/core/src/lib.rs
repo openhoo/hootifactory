@@ -4,6 +4,7 @@
 //!
 //! Port of `packages/core/src` (see `docs/ARCHITECTURE-RUST.md` §4.2).
 
+pub mod client_ip;
 pub mod digest;
 pub mod errors;
 pub mod net;
@@ -50,7 +51,6 @@ mod surface {
     #[test]
     fn re_exports_the_shared_public_surface() {
         use super::*;
-
         assert_eq!(SHA256_PREFIX, "sha256:");
         assert_eq!(DEFAULT_BLOB_KEY_PREFIX, "blobs/sha2");
         assert_eq!(DEFAULT_MAX_HOPS, 3);
@@ -66,6 +66,11 @@ mod surface {
         );
         assert!(is_valid_digest(digest.as_str()));
         assert!(assert_digest("sha256:nope").is_err());
+    }
+
+    #[test]
+    fn re_exports_network_and_error_surfaces() {
+        use super::*;
 
         assert!(is_private_host("127.0.0.1"));
         assert!(!is_private_host("example.com"));
@@ -92,6 +97,11 @@ mod surface {
         assert_eq!(error_message(std::io::Error::other("boom")), "boom");
         let boxed: BoxError = as_error(std::io::Error::other("boxed"));
         assert_eq!(boxed.to_string(), "boxed");
+    }
+
+    #[test]
+    fn re_exports_validation_and_runtime_surfaces() {
+        use super::*;
 
         assert_eq!(trim_char("//a/b//", '/'), "a/b");
         assert_eq!(strip_trailing_slashes(Some("https://x/")), Some("https://x"));

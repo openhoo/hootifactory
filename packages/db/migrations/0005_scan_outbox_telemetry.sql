@@ -1,1 +1,0 @@
-ALTER TABLE "scan_outbox" ADD COLUMN "telemetry" jsonb;

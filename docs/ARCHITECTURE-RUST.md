@@ -1,12 +1,12 @@
 # Hootifactory — Rust Workspace Architecture (Contract)
 
-This document is the binding contract for the full TypeScript → Rust rewrite of Hootifactory.
+This document records the binding architecture of the completed TypeScript → Rust rewrite.
 Every contributor (human or agent) MUST follow it. Where this doc pins an API signature, that
 signature is the cross-crate seam; do not change it unilaterally.
 
-Reference implementation: the TypeScript sources under `apps/` and `packages/` remain until cutover.
-**Behavior parity beats code elegance**: same wire shapes, same status codes, same error codes,
-same SQL semantics, same security properties. When in doubt, read the TS source named here.
+The TypeScript implementation was removed at cutover. **Behavior parity beats code elegance**:
+wire shapes, status codes, error codes, SQL semantics, and security properties remain compatibility
+contracts. Rust tests and the public protocol documentation are now the executable source of truth.
 
 ---
 
@@ -77,7 +77,8 @@ types ← config ← core ← {db,storage,observability,email,queue,scan-core}
 auth ← {db,core,types,config,observability}
 scanner ← {scan-core,core,config}; scanners ← scanner
 registry ← {core,types,auth}                    (SDK stays infrastructure-free: NO db/storage/tokio-fs)
-registries ← registry
+registries ← registry; registry-runtime ← {registry,registries}
+contracts ← {types,scan-core}
 registry-platform ← {db,storage,auth,registry,queue,scan-core,contracts}
 api ← {everything above}; scan-worker/mail-worker ← their domains
 ```
@@ -85,8 +86,8 @@ api ← {everything above}; scan-worker/mail-worker ← their domains
 Hard rules:
 - `core`: pure utilities only — no DB, no S3, no env access beyond parameters passed in.
 - `registry` + `scanner` (SDKs): no infrastructure imports; concrete IO happens in callers/platform.
-- Apps never import `registries::*`/`scanners::*` concretely — only via `registry-runtime` /
-  `scanners` manifests.
+- Registry-facing apps never import `registries::*` concretely; formats resolve through the
+  `registry-runtime` manifest. The scan worker resolves engines through the `scanners` manifest.
 - No crate reaches into another crate's private modules; public API via `lib.rs` re-exports.
 
 ## 3. Wire compatibility invariants (non-negotiable)
@@ -241,9 +242,9 @@ pub struct RuntimeOptions { pub cli_runtime: ScannerCliRuntime, pub timeout: Dur
 
 ## 5. Domain porting notes (per area)
 
-- **DB**: see `packages/db/src/schema/*.ts` (23 tables). Preserve double-encoded `package_versions.metadata`
-  convention OR normalize to single-encoded jsonb — DECISION: normalize to single jsonb in the new
-  baseline migration (no legacy data carried), simplifying all reads. Everything else byte-parity.
+- **DB**: the 23-table schema is owned by `crates/db/migrations/0000_init.sql`. The former
+  double-encoded `package_versions.metadata` convention is normalized to single jsonb in the fresh
+  Rust baseline migration (no legacy data carried).
 - **Auth**: grant scope matching (`'*'`, `'x/*'`, `'x*'`, exact), permission implies-graph,
   system.admin CHECK constraints, deactivation snapshot/restore, throttle CASE-upsert — port SQL verbatim.
 - **OIDC**: PKCE S256, HMAC-signed state cookie (`base64url(json).hexHMAC-SHA256`), fail-closed

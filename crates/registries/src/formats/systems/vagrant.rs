@@ -363,6 +363,10 @@ async fn upsert_provider_asset(
 /// addressably, create-or-patch the box version with the new provider entry,
 /// attach the asset + scan intent, and reject duplicates/empties with the
 /// exact TS status codes and bodies.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear publish transaction keeps protocol ordering auditable"
+)]
 async fn handle_vagrant_publish(
     user: &str,
     box_param: &str,

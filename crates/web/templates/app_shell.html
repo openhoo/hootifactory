@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}{{ shell.title }}{% endblock %}
+{% block body %}
+<div class="shell">
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+      <div class="brand"><span class="brand-mark"></span>Hootifactory</div>
+      <nav class="nav">
+        {% for item in shell.nav %}
+        <a href="{{ item.href }}" class="{% if item.active %}active{% endif %}">{{ item.label }}</a>
+        {% endfor %}
+      </nav>
+      <div class="side-note">
+        <strong>Module-based registry</strong>
+        Install modules, create repositories.
+      </div>
+    </div>
+  </aside>
+  <div class="main-col">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="org-label">Org</span>
+        <form method="post" action="/ui/org-switch" class="inline-form">
+          <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+          <input type="hidden" name="returnTo" value="">
+          <select class="input" name="org" onchange="this.form.submit()" aria-label="Switch organization" data-testid="org-switcher">
+            {% for org in shell.orgs %}
+            <option value="{{ org.id }}" {% if org.selected %}selected{% endif %}>{{ org.label }}</option>
+            {% endfor %}
+          </select>
+        </form>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <button type="button" class="theme-toggle" data-theme-toggle aria-label="Theme">{{ shell.theme_label }}</button>
+        <span class="muted small">{{ shell.user_label }}</span>
+        <form method="post" action="/logout" class="inline-form">
+          <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+          <button type="submit" class="btn btn-sm">Sign out</button>
+        </form>
+      </div>
+    </header>
+    <main class="content">
+      <div class="page">
+        {% if let Some(e) = shell.flash_error %}<div class="banner banner-error">{{ e }}</div>{% endif %}
+        {% if let Some(n) = shell.flash_notice %}<div class="banner banner-notice">{{ n }}</div>{% endif %}
+        {% block page %}{% endblock %}
+      </div>
+    </main>
+  </div>
+</div>
+{% endblock %}

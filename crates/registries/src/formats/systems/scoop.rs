@@ -510,6 +510,10 @@ fn json_response(status: StatusCode, body: &Value) -> RegistryResponse {
 
 /// Handle `PUT /<app>` (HOOTIFACTORY EXTENSION): store the artifact immutably
 /// and commit its derived metadata via the shared immutable-version flow.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear publish transaction keeps protocol ordering auditable"
+)]
 async fn handle_scoop_publish(
     app: &str,
     content_type: Option<&str>,

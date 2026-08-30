@@ -129,6 +129,199 @@ fn consumer_findings(
     consumer.findings()
 }
 
+struct ContentScannerPlan {
+    scanners: Vec<ResolvedScanner>,
+    available_ids: Vec<&'static str>,
+    unavailable: Vec<ScannerFailure>,
+}
+
+impl ContentScannerPlan {
+    fn from_runtime(runtime: &ScannerRuntime) -> Self {
+        let scanners: Vec<ResolvedScanner> = runtime
+            .scanners
+            .iter()
+            .filter(|scanner| {
+                scanner.plugin.capabilities().input_kind == scanner::InputKind::Content
+            })
+            .cloned()
+            .collect();
+        let available_ids = scanners
+            .iter()
+            .filter(|scanner| scanner.available)
+            .map(|scanner| scanner.plugin.id())
+            .collect();
+        let unavailable = scanners
+            .iter()
+            .filter(|scanner| !scanner.available)
+            .map(|scanner| ScannerFailure {
+                scanner: scanner.plugin.id().to_owned(),
+                error: format!("{} is unavailable", scanner.plugin.id()).into(),
+            })
+            .collect();
+        Self { scanners, available_ids, unavailable }
+    }
+
+    fn should_run(&self) -> bool {
+        !self.available_ids.is_empty()
+    }
+}
+
+struct ScratchGuard(Option<std::path::PathBuf>);
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn prepare_payload_path(
+    env: &config::Env,
+    digest: &str,
+    required: bool,
+) -> Result<(ScratchGuard, Option<std::path::PathBuf>), crate::WorkerError> {
+    if !required {
+        return Ok((ScratchGuard(None), None));
+    }
+    let base = env.scanner.scratch_dir.trim_end_matches('/');
+    std::fs::create_dir_all(base)
+        .map_err(|error| crate::WorkerError(format!("scratch dir setup failed: {error}")))?;
+    let temp = tempfile::Builder::new()
+        .prefix("scan-")
+        .tempdir_in(base)
+        .map_err(|error| crate::WorkerError(format!("scratch dir setup failed: {error}")))?;
+    let payload = temp.path().join(sanitize_file_name(digest));
+    Ok((ScratchGuard(Some(temp.keep())), Some(payload)))
+}
+
+async fn verify_blob(
+    store: &BlobByteStore,
+    digest: &str,
+    allow_missing: bool,
+    max_bytes: u64,
+) -> Result<bool, crate::WorkerError> {
+    let stat_key = cas_key(digest)?;
+    let stat = store
+        .stat(&stat_key)
+        .await
+        .map_err(|error| crate::WorkerError(format!("blob stat failed for {digest}: {error}")))?;
+    let Some(stat) = stat else {
+        observability::span::add_span_event(
+            "scan.bytes_missing",
+            &[("artifact.digest", serde_json::Value::from(digest))],
+        );
+        return if allow_missing {
+            Ok(false)
+        } else {
+            err(format!("blob bytes missing for artifact {digest}"))
+        };
+    };
+    observability::span::set_active_span_attributes([
+        ("scan.bytes.available", serde_json::Value::from(true)),
+        ("artifact.size", serde_json::Value::from(stat.size)),
+        ("scan.max_bytes", serde_json::Value::from(max_bytes)),
+    ]);
+    if stat.size <= max_bytes {
+        return Ok(true);
+    }
+    observability::span::add_span_event(
+        "scan.bytes_too_large",
+        &[("artifact.size", serde_json::Value::from(stat.size))],
+    );
+    err(format!("blob {digest} exceeds SCAN_MAX_BYTES ({} > {max_bytes})", stat.size))
+}
+
+fn ensure_external_runtime(runtime: &ScannerRuntime) -> Result<(), crate::WorkerError> {
+    if !crate::scan_runtime::should_fail_for_missing_external_scanner(runtime) {
+        return Ok(());
+    }
+    observability::span::add_span_event(
+        "scan.external_unavailable",
+        &[(
+            "scan.cli_runtime",
+            serde_json::Value::from(format!("{:?}", runtime.options.cli_runtime)),
+        )],
+    );
+    tracing::warn!(
+        cli_runtime = ?runtime.options.cli_runtime,
+        "external scanner runtime unavailable"
+    );
+    err(crate::scan_runtime::unavailable_external_scanner_message(runtime))
+}
+
+fn coverage_failures(
+    external: &[ScannerFailure],
+    unavailable: &[ScannerFailure],
+) -> Vec<ScannerFailure> {
+    external
+        .iter()
+        .chain(unavailable)
+        .map(|failure| ScannerFailure {
+            scanner: failure.scanner.clone(),
+            error: format!("{} failed", failure.scanner).into(),
+        })
+        .collect()
+}
+
+fn ensure_content_coverage(
+    plan: &ContentScannerPlan,
+    external: &scanner::ScannerFanoutResult,
+) -> Result<(), crate::WorkerError> {
+    let failures = coverage_failures(&external.errors, &plan.unavailable);
+    let uncovered = uncovered_gating_finding_types(&plan.scanners, &failures);
+    if !uncovered.is_empty() {
+        let names: Vec<&'static str> = uncovered.iter().map(|kind| kind.as_str()).collect();
+        observability::span::set_active_span_attributes([(
+            "scan.content.uncovered_finding_types",
+            serde_json::Value::from(names.join(",")),
+        )]);
+        return err(format!(
+            "content scanner(s) failed or were unavailable, dropping gating coverage for {}: {}",
+            names.join(", "),
+            failures.iter().map(|failure| failure.scanner.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !external.attempted.is_empty() && external.errors.len() == external.attempted.len() {
+        return err(format!(
+            "all {} content scanner(s) failed: {}",
+            external.attempted.len(),
+            external
+                .errors
+                .iter()
+                .map(|failure| failure.scanner.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(())
+}
+
+async fn run_external_scanners(
+    runtime: &ScannerRuntime,
+    plan: &ContentScannerPlan,
+    digest: &str,
+    path: &std::path::Path,
+) -> Result<Vec<NormalizedFinding>, crate::WorkerError> {
+    let target = ContentScanTarget::from_path(path);
+    let ctx = RunCtx::new(std::sync::Arc::clone(&runtime.options));
+    let external = run_content_scanners(&runtime.scanners, &target, &ctx).await;
+    for failure in &external.errors {
+        observability::span::add_span_event(
+            "scan.external_scanner_failed",
+            &[("scan.scanner", serde_json::Value::from(failure.scanner.clone()))],
+        );
+        tracing::warn!(
+            scanner = %failure.scanner,
+            digest,
+            error = %failure.error,
+            "content scanner failed; continuing with remaining scanners"
+        );
+    }
+    ensure_content_coverage(plan, &external)?;
+    Ok(external.findings)
+}
+
 /// Scan one stored payload (`scanStoredBytes`).
 pub async fn scan_stored_bytes(mut input: StoredByteScanInput<'_>) -> ScanResult {
     let StoredByteScanInput {
@@ -152,33 +345,8 @@ pub async fn scan_stored_bytes(mut input: StoredByteScanInput<'_>) -> ScanResult
     scanned_blob_digests.insert(digest.to_owned());
     let _guard = tracing::info_span!("scan.bytes", "artifact.digest" = digest).entered();
     let max_bytes = env.scanner.max_bytes;
-    let stat_key = cas_key(digest)?;
-
-    let Some(stat) = store
-        .stat(&stat_key)
-        .await
-        .map_err(|e| crate::WorkerError(format!("blob stat failed for {digest}: {e}")))?
-    else {
-        observability::span::add_span_event(
-            "scan.bytes_missing",
-            &[("artifact.digest", serde_json::Value::from(digest))],
-        );
-        if *allow_missing {
-            return Ok(StoredByteScanResult::default());
-        }
-        return err(format!("blob bytes missing for artifact {digest}"));
-    };
-    observability::span::set_active_span_attributes([
-        ("scan.bytes.available", serde_json::Value::from(true)),
-        ("artifact.size", serde_json::Value::from(stat.size)),
-        ("scan.max_bytes", serde_json::Value::from(max_bytes)),
-    ]);
-    if stat.size > max_bytes {
-        observability::span::add_span_event(
-            "scan.bytes_too_large",
-            &[("artifact.size", serde_json::Value::from(stat.size))],
-        );
-        return err(format!("blob {digest} exceeds SCAN_MAX_BYTES ({} > {max_bytes})", stat.size));
+    if !verify_blob(store, digest, *allow_missing, max_bytes).await? {
+        return Ok(StoredByteScanResult::default());
     }
 
     // Availability is probed only once at startup (resolve_scanners), so an
@@ -188,67 +356,13 @@ pub async fn scan_stored_bytes(mut input: StoredByteScanInput<'_>) -> ScanResult
     // lifetime (ClamAV unavailable at boot while Grype runs: enforce-mode would
     // serve artifacts with zero malware scanning). Collect unavailable content
     // scanners here so the coverage gate fails closed on them too.
-    let content_scanners: Vec<ResolvedScanner> = scanner_runtime
-        .scanners
-        .iter()
-        .filter(|s| s.plugin.capabilities().input_kind == scanner::InputKind::Content)
-        .cloned()
-        .collect();
-    let available_ids: Vec<&'static str> =
-        content_scanners.iter().filter(|s| s.available).map(|s| s.plugin.id()).collect();
-    let should_run_content_scanners = !available_ids.is_empty();
-    let unavailable_content: Vec<ScannerFailure> = content_scanners
-        .iter()
-        .filter(|s| !s.available)
-        .map(|s| ScannerFailure {
-            scanner: s.plugin.id().to_owned(),
-            error: format!("{} is unavailable", s.plugin.id()).into(),
-        })
-        .collect();
+    let plan = ContentScannerPlan::from_runtime(scanner_runtime);
     observability::span::set_active_span_attributes([(
         "scan.content.scanners",
-        serde_json::Value::from(available_ids.join(",")),
+        serde_json::Value::from(plan.available_ids.join(",")),
     )]);
-    if crate::scan_runtime::should_fail_for_missing_external_scanner(scanner_runtime) {
-        observability::span::add_span_event(
-            "scan.external_unavailable",
-            &[(
-                "scan.cli_runtime",
-                serde_json::Value::from(format!("{:?}", scanner_runtime.options.cli_runtime)),
-            )],
-        );
-        tracing::warn!(
-            cli_runtime = ?scanner_runtime.options.cli_runtime,
-            "external scanner runtime unavailable"
-        );
-        return err(crate::scan_runtime::unavailable_external_scanner_message(scanner_runtime));
-    }
-
-    // Temp dir lives across the whole body and is removed unconditionally.
-    struct ScratchGuard(Option<std::path::PathBuf>);
-    impl Drop for ScratchGuard {
-        fn drop(&mut self) {
-            if let Some(dir) = self.0.take() {
-                // Best-effort cleanup like TS `rm(dir, { recursive, force })`.
-                let _ = std::fs::remove_dir_all(dir);
-            }
-        }
-    }
-    let mut scratch = ScratchGuard(None);
-    let mut payload_path: Option<std::path::PathBuf> = None;
-    if should_run_content_scanners {
-        let base = env.scanner.scratch_dir.trim_end_matches('/');
-        if let Err(e) = std::fs::create_dir_all(base) {
-            return err(format!("scratch dir setup failed: {e}"));
-        }
-        match tempfile::Builder::new().prefix("scan-").tempdir_in(base) {
-            Ok(temp) => {
-                payload_path = Some(temp.path().join(sanitize_file_name(digest)));
-                scratch.0 = Some(temp.keep());
-            }
-            Err(e) => return err(format!("scratch dir setup failed: {e}")),
-        }
-    }
+    ensure_external_runtime(scanner_runtime)?;
+    let (_scratch, payload_path) = prepare_payload_path(env, digest, plan.should_run())?;
 
     let consumer_entries = stream_consumers_for(&scanner_runtime.scanners);
     let mut consumers: Vec<Box<dyn scanner::ScannerStreamConsumer>> =
@@ -262,64 +376,11 @@ pub async fn scan_stored_bytes(mut input: StoredByteScanInput<'_>) -> ScanResult
         serde_json::Value::from(findings.len()),
     )]);
 
-    if should_run_content_scanners {
+    if plan.should_run() {
         let Some(path) = payload_path.as_ref() else {
             return err("content scanners requested but no temp payload path was prepared");
         };
-        let target = ContentScanTarget::from_path(path);
-        let ctx = RunCtx::new(std::sync::Arc::clone(&scanner_runtime.options));
-        let external = run_content_scanners(&scanner_runtime.scanners, &target, &ctx).await;
-        for failure in &external.errors {
-            observability::span::add_span_event(
-                "scan.external_scanner_failed",
-                &[("scan.scanner", serde_json::Value::from(failure.scanner.clone()))],
-            );
-            tracing::warn!(
-                scanner = %failure.scanner,
-                digest,
-                error = %failure.error,
-                "content scanner failed; continuing with remaining scanners"
-            );
-        }
-        // Stay fail-closed. A single sibling success must NOT mask a failure that
-        // dropped gating coverage: if a FAILED (or startup-unavailable) scanner was
-        // the only source of a gating finding type (e.g. ClamAV is the sole
-        // `malware` source while Grype/Trivy emit `vuln`), the artifact would be
-        // marked clean and bypass the enforce-mode malware gate. Throwing keeps it
-        // pending/blocked so the job retries with the dropped scanner restored.
-        let coverage_failures: Vec<ScannerFailure> = external
-            .errors
-            .iter()
-            .chain(unavailable_content.iter())
-            .map(|f| ScannerFailure {
-                scanner: f.scanner.clone(),
-                error: format!("{} failed", f.scanner).into(),
-            })
-            .collect();
-        let uncovered = uncovered_gating_finding_types(&content_scanners, &coverage_failures);
-        if !uncovered.is_empty() {
-            let names: Vec<&'static str> = uncovered.iter().map(|t| t.as_str()).collect();
-            observability::span::set_active_span_attributes([(
-                "scan.content.uncovered_finding_types",
-                serde_json::Value::from(names.join(",")),
-            )]);
-            return err(format!(
-                "content scanner(s) failed or were unavailable, dropping gating coverage for {}: {}",
-                names.join(", "),
-                coverage_failures.iter().map(|e| e.scanner.as_str()).collect::<Vec<_>>().join(", ")
-            ));
-        }
-        // Even when no gating type was dropped, every attempted scanner failing
-        // means we have no real result at all — never return a clean-looking
-        // empty result.
-        if !external.attempted.is_empty() && external.errors.len() == external.attempted.len() {
-            return err(format!(
-                "all {} content scanner(s) failed: {}",
-                external.attempted.len(),
-                external.errors.iter().map(|e| e.scanner.as_str()).collect::<Vec<_>>().join(", ")
-            ));
-        }
-        findings.extend(external.findings);
+        findings.extend(run_external_scanners(scanner_runtime, &plan, digest, path).await?);
         observability::span::set_active_span_attributes([(
             "scan.content.findings",
             serde_json::Value::from(findings.len()),

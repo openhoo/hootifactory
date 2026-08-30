@@ -26,9 +26,9 @@ use registry::{
     NewPackageRef, PackageParamOptions, PackageRow, PackageRuleOptions, Permission,
     PermissionInput, PublishImmutableVersionBlobInput, RegistryPlugin, RegistryRequest,
     RegistryResponse, RequestCtx, RouteEntry, RouteMatch, ScanProvider, ScanTag, ServeBlobRefKey,
-    StoreBlobWithRefInput, artifact_rule, basic_auth_challenge, by_params, package_rule,
-    publish_immutable_version_blob_response, registry_error_to_module_response,
-    text_response_with_etag,
+    ServeRegistryBlobOptions, StoreBlobWithRefInput, artifact_rule, basic_auth_challenge,
+    by_params, package_rule, publish_immutable_version_blob_response,
+    registry_error_to_module_response, serve_registry_blob, text_response_with_etag,
 };
 
 pub const NAR_BLOB_KIND: &str = "nix_nar";
@@ -719,12 +719,11 @@ fn store_hash_from_narinfo_param(param: &str) -> Option<&str> {
     param.strip_suffix(".narinfo")
 }
 
-/// Strip a `nar/<filehash>.nar[.ext]` filename down to the bare file hash.
-/// Nix appends compression extensions to published URLs, but the blob is
-/// content-addressed by the hash alone.
+/// Strip the route's `<filehash>.nar[.ext]` filename parameter down to the
+/// bare file hash. Nix appends compression extensions to published URLs, but
+/// the blob is content-addressed by the hash alone.
 fn file_hash_from_nar_param(param: &str) -> Option<&str> {
-    let rest = param.strip_prefix("nar/")?;
-    let (hash, ext) = rest.split_once(".nar")?;
+    let (hash, ext) = param.split_once(".nar")?;
     if !(ext.is_empty()
         || (ext.starts_with('.') && ext[1..].bytes().all(|b| b.is_ascii_alphanumeric())))
     {
@@ -773,6 +772,36 @@ impl NixAdapter {
             .find_live_version(&registry::PackageHandle::from(&pkg), NARINFO_VERSION)
             .await?;
         Ok(parse_nar_info_meta(row.as_ref().map(|r| &r.metadata)))
+    }
+
+    async fn serve_nar(
+        &self,
+        file_hash: &str,
+        req_headers: &http::HeaderMap,
+        ctx: &RequestCtx,
+    ) -> Result<RegistryResponse, RegistryError> {
+        let scope = nar_blob_scope(file_hash);
+        let asset = ctx
+            .data
+            .find_asset_by_scope(NAR_BLOB_KIND, &scope)
+            .await?
+            .ok_or_else(|| Errors::not_found(None))?;
+        serve_registry_blob(
+            ctx,
+            ServeRegistryBlobOptions {
+                digest: asset.digest,
+                kind: NAR_BLOB_KIND.into(),
+                scope,
+                content_type: "application/x-nix-nar".into(),
+                download_filename: None,
+                extra_headers: Vec::new(),
+                blocked: None,
+                req_headers: Some(req_headers.clone()),
+                etag: None,
+                missing: None,
+            },
+        )
+        .await
     }
 }
 
@@ -865,7 +894,11 @@ impl RegistryPlugin for NixAdapter {
                     Err(err) => Err(err),
                 },
             },
-            "nar" | "putNar" => match require_file_hash(m.param("filename").unwrap_or_default()) {
+            "nar" => match require_file_hash(m.param("filename").unwrap_or_default()) {
+                Err(err) => Err(err),
+                Ok(raw_hash) => self.serve_nar(raw_hash, req.headers(), &ctx).await,
+            },
+            "putNar" => match require_file_hash(m.param("filename").unwrap_or_default()) {
                 Err(err) => Err(err),
                 Ok(raw_hash) => {
                     let (_, body) = req.into_parts();
@@ -1124,16 +1157,14 @@ mod tests {
     #[test]
     fn nar_param_and_narinfo_param_extraction() {
         let full_hash = "0".repeat(52);
+        assert_eq!(file_hash_from_nar_param(&format!("{full_hash}.nar")), Some(full_hash.as_str()));
         assert_eq!(
-            file_hash_from_nar_param(&format!("nar/{full_hash}.nar")),
+            file_hash_from_nar_param(&format!("{full_hash}.nar.zst")),
             Some(full_hash.as_str())
         );
-        assert_eq!(
-            file_hash_from_nar_param(&format!("nar/{full_hash}.nar.zst")),
-            Some(full_hash.as_str())
-        );
-        assert_eq!(file_hash_from_nar_param(&format!("nar/{full_hash}.nar.x.y")), None);
-        assert_eq!(file_hash_from_nar_param(&format!("nar/{full_hash}.nar/")), None);
+        assert_eq!(file_hash_from_nar_param(&format!("{full_hash}.nar.x.y")), None);
+        assert_eq!(file_hash_from_nar_param(&format!("{full_hash}.nar/")), None);
+        assert_eq!(file_hash_from_nar_param(&format!("nar/{full_hash}.nar")), None);
         assert_eq!(file_hash_from_nar_param("nope"), None);
 
         assert_eq!(

@@ -59,8 +59,9 @@ fn unique_key(label: &str) -> String {
     format!("it-email-{label}-{nanos}")
 }
 
-async fn cleanup(db: &Db) {
-    sqlx::query("DELETE FROM email_deliveries WHERE delivery_key LIKE 'it-email-%'")
+async fn cleanup(db: &Db, key: &str) {
+    sqlx::query("DELETE FROM email_deliveries WHERE delivery_key = $1")
+        .bind(key)
         .execute(db.pool())
         .await
         .expect("cleanup delete");
@@ -86,7 +87,6 @@ async fn sent_at_of(db: &Db, key: &str) -> Option<Option<DateTime<Utc>>> {
 #[tokio::test]
 async fn claim_send_confirm_cycle_is_idempotent_per_delivery_key() {
     let Some(db) = migrate_or_skip().await else { return };
-    cleanup(&db).await;
 
     let key = unique_key("cycle");
     let job = password_reset_job(&key);
@@ -113,13 +113,12 @@ async fn claim_send_confirm_cycle_is_idempotent_per_delivery_key() {
 
     // Re-delivery of the same key is an idempotent skip.
     assert_eq!(claim_delivery(&db, &job, Utc::now()).await.unwrap(), ClaimOutcome::AlreadySent);
-    cleanup(&db).await;
+    cleanup(&db, &key).await;
 }
 
 #[tokio::test]
 async fn failed_send_rolls_back_so_a_retry_reclaims_immediately() {
     let Some(db) = migrate_or_skip().await else { return };
-    cleanup(&db).await;
 
     let key = unique_key("rollback");
     let job = password_reset_job(&key);
@@ -135,13 +134,12 @@ async fn failed_send_rolls_back_so_a_retry_reclaims_immediately() {
 
     // A slow loser (stale stamp) cannot delete the takeover's live claim.
     assert!(!rollback_claim(&db, &key, stamp).await.unwrap());
-    cleanup(&db).await;
+    cleanup(&db, &key).await;
 }
 
 #[tokio::test]
 async fn takes_over_abandoned_unconfirmed_claims_past_the_threshold() {
     let Some(db) = migrate_or_skip().await else { return };
-    cleanup(&db).await;
 
     let key = unique_key("takeover");
     let job = password_reset_job(&key);
@@ -168,13 +166,12 @@ async fn takes_over_abandoned_unconfirmed_claims_past_the_threshold() {
     mark_sent(&db, &key, takeover_stamp, Utc::now()).await.unwrap();
     backdate_claim(&db, &key, email::CLAIM_TAKEOVER_AFTER_SECS * 10).await;
     assert_eq!(claim_delivery(&db, &job, Utc::now()).await.unwrap(), ClaimOutcome::AlreadySent);
-    cleanup(&db).await;
+    cleanup(&db, &key).await;
 }
 
 #[tokio::test]
 async fn claims_persist_the_job_identity_columns() {
     let Some(db) = migrate_or_skip().await else { return };
-    cleanup(&db).await;
 
     let oidc = email::parse_email_job(&serde_json::json!({
         "template": "oidc_link",
@@ -198,5 +195,5 @@ async fn claims_persist_the_job_identity_columns() {
         row,
         ("oidc_link".to_owned(), "bob@example.test".to_owned(), oidc.delivery_key().to_owned())
     );
-    cleanup(&db).await;
+    cleanup(&db, oidc.delivery_key()).await;
 }

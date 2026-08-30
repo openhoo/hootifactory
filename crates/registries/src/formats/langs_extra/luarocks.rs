@@ -825,6 +825,10 @@ fn descriptive_meta(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear metadata update keeps archive and version ordering auditable"
+)]
 async fn add_arch_to_version(
     ctx: &RequestCtx,
     package: &PackageHandle,

@@ -537,6 +537,10 @@ fn json_status(status: StatusCode, body: &serde_json::Value) -> RegistryResponse
 /// immutable version blob keyed by the symbolic name, and record the
 /// coordinates the download + index routes resolve against. A re-publish of
 /// an existing (symbolicName, version) conflicts.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear publish transaction keeps protocol ordering auditable"
+)]
 async fn handle_p2_publish(
     kind: P2ArtifactKind,
     url_filename: Option<&str>,

@@ -1,0 +1,48 @@
+{% extends "app_shell.html" %}
+{% block page %}
+<div class="page-head">
+  <div class="page-title">
+    <h1>Repositories</h1>
+    <p>Hosted, proxy and virtual repositories across every installed module.</p>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <form method="get" action="/repositories" class="inline-form">
+      <input class="input searchbox" type="search" name="q" value="{{ q }}" placeholder="Search…" aria-label="Search repositories">
+    </form>
+    <a class="btn btn-primary" href="/repositories/new" data-testid="new-repo">New repository</a>
+  </div>
+</div>
+
+<div class="card table-wrap">
+  <table class="table">
+    <thead>
+      <tr><th>Name</th><th>Module</th><th>Kind</th><th>Visibility</th></tr>
+    </thead>
+    <tbody>
+      {% for r in repos %}
+      {% include "partials/repo_row.html" %}
+      {% endfor %}
+      {% if repos.is_empty() %}
+      <tr><td colspan="4">
+        <div class="empty">
+          {% if q.is_empty() %}
+          <strong>No repositories yet</strong>Create your first repository to get started.
+          {% else %}
+          <strong>No matches</strong>Try a different search term.
+          {% endif %}
+        </div>
+      </td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+  {% if shown > 0 %}
+  <div class="table-foot">
+    <span>Showing {{ shown }} of {{ total }}</span>
+    <span style="display:flex;gap:8px;">
+      {% if has_prev %}<a class="btn btn-sm" href="{{ prev_url }}">← Previous</a>{% endif %}
+      {% if has_next %}<a class="btn btn-sm" href="{{ next_url }}">Show more →</a>{% endif %}
+    </span>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

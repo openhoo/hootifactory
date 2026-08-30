@@ -20,7 +20,7 @@ use http::{HeaderName, HeaderValue};
 use registry::{BlobRefInfo, RequestCtx, ServeBlobDirective, ServeBlobRefKey};
 use serde_json::json;
 
-use super::validation::is_valid_digest;
+use super::validation::{is_valid_digest, parse_blob_range};
 
 /// Content type every OCI blob body carries (`buildOciBlobHeaders`).
 pub const OCI_BLOB_CONTENT_TYPE: &str = "application/octet-stream";
@@ -143,15 +143,24 @@ pub async fn get_blob(
     ctx: &RequestCtx,
     image: &str,
     digest: &str,
+    headers: &http::HeaderMap,
 ) -> Result<registry::RegistryResponse, RegistryError> {
     assert_blob_digest(digest)?;
-    assert_blob_serveable(ctx, image, digest).await?;
+    let info = assert_blob_serveable(ctx, image, digest).await?;
+    let range = match parse_blob_range(
+        headers.get(http::header::RANGE).and_then(|value| value.to_str().ok()),
+        info.size_bytes,
+    ) {
+        Ok(range) => range,
+        Err(_) => return Ok(build_oci_range_not_satisfiable_response(info.size_bytes)),
+    };
     let cache_control = registry::immutable_registry_blob_cache_control(&ctx.repo, &ctx.principal);
     ctx.data
         .serve_blob_if_clean(ServeBlobDirective {
             digest: digest.to_string(),
             content_type: OCI_BLOB_CONTENT_TYPE.to_string(),
             download_filename: None,
+            byte_range: range,
             extra_headers: vec![
                 ("accept-ranges".to_string(), "bytes".to_string()),
                 ("cache-control".to_string(), cache_control.to_string()),

@@ -1,0 +1,20 @@
+<tr>
+  <td style="font-weight:550;">{{ t.name }}</td>
+  {% if can_see_owners %}<td class="muted">{{ t.owner_label }}</td>{% endif %}
+  <td class="mono muted small">{{ t.prefix }}…</td>
+  <td>{{ t.type_label }}</td>
+  <td class="muted small" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="{{ t.grants_summary }}">{{ t.grants_summary }}</td>
+  <td class="muted small">expires {{ t.expires_label }}</td>
+  <td>{% if t.revoked %}<span class="pill pill-danger">revoked</span>{% else %}<span class="pill pill-success">active</span>{% endif %}</td>
+  <td>
+    <div class="row-actions">
+      {% if !t.revoked %}
+      <form method="post" action="/tokens/revoke" class="inline-form">
+        <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+        <input type="hidden" name="token_id" value="{{ t.id }}">
+        <button type="submit" class="btn btn-sm btn-danger">Revoke</button>
+      </form>
+      {% endif %}
+    </div>
+  </td>
+</tr>

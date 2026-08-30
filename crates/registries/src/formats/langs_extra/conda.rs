@@ -801,6 +801,10 @@ fn err_response(err: &RegistryError) -> RegistryResponse {
 /// (`handleCondaPublish`). The permission check (and audit scope) is performed
 /// against the URL `:subdir/:filename`; the publish must store exactly that
 /// path, never the filename the uploaded part happens to carry.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear publish transaction keeps protocol ordering auditable"
+)]
 async fn handle_conda_publish(
     subdir: &str,
     expected_filename: &str,
@@ -1289,6 +1293,7 @@ async fn mirror_package(
                 kind: CONDA_PACKAGE_KIND.to_string(),
                 scope,
                 previous_digest: None,
+                asset: None,
             },
         })
         .await
@@ -1306,6 +1311,10 @@ async fn mirror_package(
 /// two queries for the whole repository no matter how many entries the
 /// upstream document lists. (Entries then mirror sequentially; a documented
 /// deviation from the TS bounded-concurrency walk with an identical result.)
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear mirror transaction keeps fetch and persistence ordering auditable"
+)]
 async fn handle_conda_proxy_ingest(subdir: &str, upstream_base: &str, ctx: &RequestCtx) -> bool {
     if !is_valid_conda_subdir(subdir) {
         return false;

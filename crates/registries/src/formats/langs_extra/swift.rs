@@ -459,6 +459,10 @@ pub enum SwiftPublishResult {
     Failed { status: StatusCode, detail: String },
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear publish transaction keeps protocol ordering auditable"
+)]
 async fn handle_swift_publish(
     scope: &str,
     name: &str,

@@ -936,6 +936,10 @@ fn meta_to_json(meta: &PuppetReleaseMeta) -> Value {
 /// Handle `POST /v3/releases`: read the module archive, parse metadata.json,
 /// reject a duplicate release, store the blob immutably, and respond 201 with
 /// the release slug (any 2xx reads as success to the Forge client).
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear publish transaction keeps protocol ordering auditable"
+)]
 async fn handle_puppet_publish(
     content_type: Option<&str>,
     body: Bytes,
@@ -1242,6 +1246,10 @@ async fn fetch_verified_puppet_release(
 /// Pull-through: mirror an upstream Forge module (all releases that advertise a
 /// verifiable file + metadata) into this proxy repo's CAS. `true` when the
 /// package row exists afterwards.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear mirror transaction keeps fetch and persistence ordering auditable"
+)]
 async fn handle_puppet_proxy_ingest(slug: &str, upstream_base: &str, ctx: &RequestCtx) -> bool {
     let Some(upstream_host) = url_host(upstream_base) else { return false };
     let Some(client) = crate::formats::systems::support::safe_client() else { return false };
@@ -1337,6 +1345,7 @@ async fn handle_puppet_proxy_ingest(slug: &str, upstream_base: &str, ctx: &Reque
                     kind: PUPPET_RELEASE_KIND.to_string(),
                     scope,
                     previous_digest: None,
+                    asset: None,
                 },
             })
             .await

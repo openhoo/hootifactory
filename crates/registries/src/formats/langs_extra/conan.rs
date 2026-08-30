@@ -547,6 +547,10 @@ fn digest_hex(digest: &str) -> &str {
 /// exists we `upsert` the revision with this single file. Scannable payloads
 /// (the package tarball / sources / exports) are enqueued for scanning
 /// (`handleConanFileUpload`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear upload transaction keeps protocol ordering auditable"
+)]
 async fn handle_conan_file_upload(
     target: &ConanFileTarget,
     body: Bytes,
@@ -605,7 +609,7 @@ async fn handle_conan_file_upload(
                 }),
                 result: json!({ "result": true }),
             }
-        }) as Box<dyn FnOnce(Option<&PatchVersionRow>) -> PatchDecision + Send>
+        }) as Box<dyn for<'a> FnOnce(Option<&'a PatchVersionRow>) -> PatchDecision + Send>
     };
 
     let patched = ctx
@@ -1005,7 +1009,7 @@ impl ConanAdapter {
         let mut results: Vec<String> =
             names.into_iter().map(|name| name.name).filter(|name| matcher.is_match(name)).collect();
         results.sort();
-        Ok(conan_json_response(Value::Array(results.into_iter().map(Value::String).collect())))
+        Ok(conan_json_response(json!({ "results": results })))
     }
 
     /// Read one stored `conaninfo.txt` blob back through the data seam, or
@@ -1020,6 +1024,7 @@ impl ConanAdapter {
                 digest: key.digest.clone(),
                 content_type: OCTET_STREAM_CONTENT_TYPE.to_string(),
                 download_filename: None,
+                byte_range: None,
                 extra_headers: Vec::new(),
                 blocked_response: conan_json_response_with_status(
                     json!({ "error": "artifact blocked by scan policy" }),

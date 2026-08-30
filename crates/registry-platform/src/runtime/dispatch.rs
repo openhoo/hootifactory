@@ -174,6 +174,59 @@ async fn proxy_error(response: RegistryResponse) -> RegistryResponse {
     res
 }
 
+fn read_only_error(adapter: &dyn RegistryPlugin, kind: &str) -> RegistryResponse {
+    module_error(
+        adapter,
+        &hooti_core::Errors::unsupported(Some(serde_json::json!({
+            "reason": format!("writes are not allowed on {kind} repositories")
+        }))),
+    )
+}
+
+async fn proxy_upstream(
+    services: &PlatformServices,
+    ctx: &RequestCtx,
+) -> Option<registry::Upstream> {
+    match load_upstream(&services.db, uuid_of(&ctx.repo.id)).await {
+        Ok(upstream) => upstream,
+        Err(err) => {
+            tracing::error!(error = %err, repo = %ctx.repo.name, "upstream load failed");
+            None
+        }
+    }
+}
+
+async fn refresh_proxy_if_stale(
+    adapter: Arc<dyn RegistryPlugin>,
+    m: &RouteMatch,
+    method: &http::Method,
+    ctx: &RequestCtx,
+    package_name: &str,
+    upstream: Option<&registry::Upstream>,
+) -> bool {
+    let Some(upstream) = upstream else { return false };
+    if !m.entry.flags.proxy_refresh_trigger
+        || method != http::Method::GET
+        || is_proxy_refresh_fresh(ctx, package_name)
+    {
+        return false;
+    }
+    tracing::debug!(
+        repo = %ctx.repo.name,
+        package = %package_name,
+        upstream = %hooti_core::redact_url_credentials(&upstream.url),
+        "proxy refresh attempted"
+    );
+    refresh_proxy_package(
+        adapter,
+        package_name.to_owned(),
+        upstream_fetch_url_of(upstream),
+        upstream.cache_ttl_seconds,
+        ctx,
+    )
+    .await
+}
+
 /// Proxy repo dispatch (`dispatchProxy`): serve locally; on a read miss,
 /// mirror from the upstream via the module hook and retry — never passthrough.
 pub async fn dispatch_proxy(
@@ -184,51 +237,20 @@ pub async fn dispatch_proxy(
     ctx: RequestCtx,
 ) -> RegistryResponse {
     if !is_read_method(req.method()) {
-        return module_error(
-            adapter.as_ref(),
-            &hooti_core::Errors::unsupported(Some(serde_json::json!(
-                { "reason": "writes are not allowed on proxy repositories" }
-            ))),
-        );
+        return read_only_error(adapter.as_ref(), "proxy");
     }
 
-    let upstream = match load_upstream(&services.db, uuid_of(&ctx.repo.id)).await {
-        Ok(u) => u,
-        Err(err) => {
-            tracing::error!(error = %err, repo = %ctx.repo.name, "upstream load failed");
-            None
-        }
-    };
-    let package_param = m.entry.package_param().to_owned();
-    let package_name = m
-        .params
-        .iter()
-        .find(|(name, _)| name == &package_param)
-        .map(|(_, value)| value.clone())
-        .unwrap_or_default();
-
-    let mut refreshed = false;
-    if let Some(upstream) = &upstream
-        && m.entry.flags.proxy_refresh_trigger
-        && req.method() == http::Method::GET
-        && !is_proxy_refresh_fresh(&ctx, &package_name)
-    {
-        let url = upstream_fetch_url_of(upstream);
-        tracing::debug!(
-            repo = %ctx.repo.name,
-            package = %package_name,
-            upstream = %hooti_core::redact_url_credentials(&upstream.url),
-            "proxy refresh attempted"
-        );
-        refreshed = refresh_proxy_package(
-            adapter.clone(),
-            package_name.clone(),
-            url,
-            upstream.cache_ttl_seconds,
-            &ctx,
-        )
-        .await;
-    }
+    let upstream = proxy_upstream(&services, &ctx).await;
+    let package_name = package_param_value(&m).unwrap_or_default();
+    let refreshed = refresh_proxy_if_stale(
+        adapter.clone(),
+        &m,
+        req.method(),
+        &ctx,
+        &package_name,
+        upstream.as_ref(),
+    )
+    .await;
 
     let local =
         adapter_response(adapter.clone(), m.clone(), request_without_body(&req), ctx.clone()).await;
@@ -457,6 +479,71 @@ fn package_param_value(m: &RouteMatch) -> Option<String> {
     m.params.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
 }
 
+async fn successful_virtual_response(
+    adapter: &dyn RegistryPlugin,
+    response: RegistryResponse,
+    member: &ResolvedRepo,
+    virtual_ctx: &RequestCtx,
+) -> RegistryResponse {
+    let content_type = response
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !should_rewrite_virtual_body(content_type)
+        || member.mount_path == virtual_ctx.repo.mount_path
+    {
+        return response;
+    }
+    rewrite_virtual_body(response, &member.mount_path, &virtual_ctx.repo.mount_path)
+        .await
+        .unwrap_or_else(|err| module_error(adapter, &err))
+}
+
+async fn dispatch_virtual_members(
+    adapter: Arc<dyn RegistryPlugin>,
+    m: RouteMatch,
+    req: RegistryRequest,
+    ctx: &RequestCtx,
+    authorizations: Vec<VirtualMemberAuthorization>,
+) -> RegistryResponse {
+    let (request_parts, _) = req.into_parts();
+    let mut last = None;
+    for authorization in authorizations {
+        if !authorization.allowed {
+            tracing::debug!(
+                virtual_repo = %ctx.repo.name,
+                member = %authorization.member.name,
+                reason = %authorization.skip_reason(),
+                "virtual member skipped by authorization"
+            );
+            continue;
+        }
+        let Some(member_ctx) = authorization.member_ctx else {
+            last = last.or_else(|| Some(virtual_member_unavailable(adapter.as_ref())));
+            continue;
+        };
+        let response = adapter_response(
+            adapter.clone(),
+            m.clone(),
+            request_from_parts(request_parts.clone(), Bytes::new()),
+            member_ctx,
+        )
+        .await;
+        if response.status().as_u16() < 400 {
+            return successful_virtual_response(
+                adapter.as_ref(),
+                response,
+                &authorization.member,
+                ctx,
+            )
+            .await;
+        }
+        last = Some(response);
+    }
+    last.unwrap_or_else(|| virtual_not_found(adapter.as_ref()))
+}
+
 /// Hosted repos bypass kind-specific behavior entirely (`dispatchByRepoKind`).
 pub async fn dispatch_hosted(
     adapter: Arc<dyn RegistryPlugin>,
@@ -493,12 +580,7 @@ pub async fn dispatch_virtual(
     ctx: RequestCtx,
 ) -> RegistryResponse {
     if !is_read_method(req.method()) {
-        return module_error(
-            adapter.as_ref(),
-            &hooti_core::Errors::unsupported(Some(serde_json::json!(
-                { "reason": "writes are not allowed on virtual repositories" }
-            ))),
-        );
+        return read_only_error(adapter.as_ref(), "virtual");
     }
     if m.entry.flags.service_index {
         // Service-index documents come from the virtual repo itself.
@@ -534,52 +616,7 @@ pub async fn dispatch_virtual(
     )
     .await;
 
-    let mut last: Option<RegistryResponse> = None;
-    for authorization in authorizations {
-        if !authorization.allowed {
-            tracing::debug!(
-                virtual_repo = %ctx.repo.name,
-                member = %authorization.member.name,
-                reason = %authorization.skip_reason(),
-                "virtual member skipped by authorization"
-            );
-            continue;
-        }
-        let Some(member_ctx) = authorization.member_ctx else {
-            last = last.or_else(|| Some(virtual_member_unavailable(adapter.as_ref())));
-            continue;
-        };
-        let res =
-            adapter_response(adapter.clone(), m.clone(), request_without_body(&req), member_ctx)
-                .await;
-        if res.status().as_u16() < 400 {
-            // Rewrite member mount → virtual mount so clients route follow-ups
-            // through the virtual repo.
-            let content_type = res
-                .headers()
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_owned();
-            if should_rewrite_virtual_body(&content_type)
-                && authorization.member.mount_path != ctx.repo.mount_path
-            {
-                return match rewrite_virtual_body(
-                    res,
-                    &authorization.member.mount_path,
-                    &ctx.repo.mount_path,
-                )
-                .await
-                {
-                    Ok(rewritten) => rewritten,
-                    Err(err) => module_error(adapter.as_ref(), &err),
-                };
-            }
-            return res;
-        }
-        last = Some(res);
-    }
-    last.unwrap_or_else(|| virtual_not_found(adapter.as_ref()))
+    dispatch_virtual_members(adapter, m, req, &ctx, authorizations).await
 }
 
 /// Mergeable-metadata path (`dispatchVirtualMetadata`): generate each allowed

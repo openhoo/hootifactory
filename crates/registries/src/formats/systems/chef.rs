@@ -1058,6 +1058,10 @@ async fn fetch_tarball(
 /// Pull-through: mirror a bounded prefix of an upstream Supermarket cookbook
 /// into this proxy repo's CAS. `true` when at least the cookbook listing was
 /// fetched and the package row exists so local reads succeed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear mirror transaction keeps fetch and persistence ordering auditable"
+)]
 async fn handle_chef_proxy_ingest(
     cookbook_name: &str,
     upstream_base: &str,
@@ -1177,6 +1181,7 @@ async fn handle_chef_proxy_ingest(
                     kind: CHEF_COOKBOOK_KIND.to_string(),
                     scope,
                     previous_digest: None,
+                    asset: None,
                 },
             })
             .await

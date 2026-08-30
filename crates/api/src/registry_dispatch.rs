@@ -70,6 +70,10 @@ fn auth_status_for_denial(code: Option<DenialCode>) -> u16 {
     if code == Some(DenialCode::Unauthenticated) { 401 } else { 403 }
 }
 
+fn challenge_header(base: &str, error: Option<&str>) -> String {
+    error.map_or_else(|| base.to_owned(), |error| format!(r#"{base},error="{error}""#))
+}
+
 fn module_envelope_response(
     adapter: &dyn registry::RegistryPlugin,
     err: &RegistryError,
@@ -121,7 +125,6 @@ type AppAuthorizeFuture =
 
 /// App-route context assembly (`tryHandleAppRoute`): platform services +
 /// bearer minting + repo resolution injected as boxed closures.
-#[allow(clippy::too_many_lines)]
 fn build_app_route_ctx(state: &AppState, auth: &AuthContext) -> registry::AppRouteCtx {
     let resolve_db = state.db.clone();
     let resolve_repository: ResolveRepositoryFn = Arc::new(move |pathname: String| {
@@ -225,6 +228,164 @@ pub fn handle_registry_request(
     Box::pin(handle_registry_request_inner(state, request))
 }
 
+struct DispatchTarget {
+    repo: registry_platform::ResolvedRepo,
+    adapter: Arc<dyn registry::RegistryPlugin>,
+    matched: registry::RouteMatch,
+    fell_back_to_get: bool,
+}
+
+async fn resolve_dispatch_target(
+    state: &AppState,
+    path: &str,
+    method: &Method,
+) -> Result<DispatchTarget, ApiError> {
+    let Some(resolution) = registry_platform::resolve_repository(&state.db, path).await? else {
+        tracing::debug!(%path, %method, "registry repository not found");
+        return Err(ApiError::from(Errors::name_unknown(Some(
+            serde_json::json!({ "path": path }),
+        ))));
+    };
+    let repo = resolution.repo;
+    let Some(adapter) = state.plugins.lookup(&repo.module_id) else {
+        return Err(ApiError::from(Errors::unsupported(Some(serde_json::json!({
+            "moduleId": repo.module_id,
+        })))));
+    };
+    let routes = state.plugins.routes_for(&repo.module_id);
+    let (matched, fell_back_to_get) = match registry::match_route(&routes, method, &resolution.rest)
+    {
+        Some(matched) => (Some(matched), false),
+        None if method == Method::HEAD => {
+            (registry::match_route(&routes, &Method::GET, &resolution.rest), true)
+        }
+        None => (None, false),
+    };
+    let Some(matched) = matched else {
+        let error = if adapter.capabilities().content_addressable {
+            Errors::name_unknown(None)
+        } else {
+            RegistryError::new(
+                StatusCode::NOT_FOUND,
+                RegistryErrorCode::NotFound,
+                "no matching registry route",
+            )
+        };
+        return Err(ApiError::from(error));
+    };
+    Ok(DispatchTarget { repo, adapter, matched, fell_back_to_get })
+}
+
+fn record_dispatch_outcome(
+    method: &Method,
+    target: &DispatchTarget,
+    status_code: u16,
+    outcome: RegistryOutcome,
+) {
+    observability::record_registry_request(observability::RegistryRequestAttrs {
+        method: method.as_str().to_owned(),
+        module_id: target.repo.module_id.clone(),
+        repo_kind: target.repo.kind.to_string(),
+        handler: Some(target.matched.entry.handler_id.to_owned()),
+        route: Some(target.matched.entry.pattern.to_owned()),
+        status_code,
+        outcome,
+    });
+}
+
+async fn authorize_dispatch(
+    auth: &AuthContext,
+    principal: Arc<Principal>,
+    method: &Method,
+    target: &DispatchTarget,
+    ctx: registry::RequestCtx,
+) -> Result<registry::RequestCtx, (Response, RegistryOutcome)> {
+    let permission =
+        target.adapter.required_permission(method, &target.matched, &ctx).map_err(|err| {
+            (module_envelope_response(target.adapter.as_ref(), &err), RegistryOutcome::Error)
+        })?;
+    let resource = permission.to_resource_ref(Some(target.repo.name.as_str()));
+    let decision = (ctx.authorize)(permission.action, Some(resource)).await;
+    if decision.allowed {
+        return Ok(ctx);
+    }
+    let status_num = auth_status_for_denial(decision.code);
+    let bearer_error = auth.registry_auth_failure.map(RegistryAuthFailure::as_str).or_else(|| {
+        (matches!(principal.as_ref(), Principal::RegistryToken { .. })
+            && decision.code == Some(DenialCode::InsufficientScope))
+        .then_some("insufficient_scope")
+    });
+    tracing::debug!(
+        repository = %target.repo.name,
+        module_id = %target.repo.module_id,
+        action = %permission.action,
+        status = status_num,
+        denial_code = ?decision.code,
+        reason = decision.reason.as_deref().unwrap_or_default(),
+        "registry authorization denied"
+    );
+    if (status_num == 401 || bearer_error == Some("insufficient_scope"))
+        && let Some(challenge) = target.adapter.auth_challenge(&permission, &ctx)
+    {
+        let error = RegistryError::new(
+            StatusCode::from_u16(challenge.status).unwrap_or(StatusCode::UNAUTHORIZED),
+            RegistryErrorCode::Unauthorized,
+            decision.reason.unwrap_or_else(|| "authentication required".to_owned()),
+        );
+        let mut response = module_envelope_response(target.adapter.as_ref(), &error);
+        if let Ok(value) =
+            http::HeaderValue::from_str(&challenge_header(&challenge.header, bearer_error))
+        {
+            response.headers_mut().insert(http::header::WWW_AUTHENTICATE, value);
+        }
+        return Err((response, RegistryOutcome::Denied));
+    }
+    let (code, default_message) = if status_num == 401 {
+        (RegistryErrorCode::Unauthorized, "authentication required")
+    } else {
+        (RegistryErrorCode::Denied, "access denied")
+    };
+    let error = RegistryError::new(
+        StatusCode::from_u16(status_num).unwrap_or(StatusCode::FORBIDDEN),
+        code,
+        decision.reason.unwrap_or_else(|| default_message.to_owned()),
+    );
+    Err((module_envelope_response(target.adapter.as_ref(), &error), RegistryOutcome::Denied))
+}
+
+async fn compress_dispatch_response(
+    state: &AppState,
+    method: &Method,
+    principal: &Principal,
+    target: &DispatchTarget,
+    response: http::Response<axum::body::Body>,
+) -> Response {
+    let stripped =
+        strip_body_for_fallback_head(method, target.fell_back_to_get, into_axum(response));
+    let cache_scope = [
+        target.repo.id.to_string(),
+        target.repo.mount_path.clone(),
+        target.matched.entry.pattern.to_owned(),
+        compression_principal_scope(principal),
+    ]
+    .join("\n");
+    let (parts, body) = stripped.into_parts();
+    let limit =
+        usize::try_from(state.env.registry.max_upload_bytes.max(64 * 1024)).unwrap_or(usize::MAX);
+    let bytes = axum::body::to_bytes(body, limit).await.unwrap_or_default();
+    compression::compress_registry_response(
+        method,
+        parts.status,
+        &parts.headers,
+        bytes,
+        target.adapter.as_ref(),
+        target.matched.entry.handler_id,
+        &cache_scope,
+        &state.compression_cache,
+    )
+    .await
+}
+
 async fn handle_registry_request_inner(
     state: AppState,
     request: axum::http::Request<axum::body::Body>,
@@ -239,7 +400,6 @@ async fn handle_registry_request_inner(
     });
     let principal = auth.principal.clone();
 
-    // 1. Module-owned app routes (OCI /v2 prelude, docker /token).
     if let Some(route) = app_route_handler(&state, &method, &path) {
         let mut ctx = build_app_route_ctx(&state, &auth);
         ctx.req = request;
@@ -248,166 +408,48 @@ async fn handle_registry_request_inner(
         return Ok((route.handler)(ctx).await);
     }
 
-    // 2. Resolve the repository by longest-prefix mount.
-    let resolution = registry_platform::resolve_repository(&state.db, &path).await?;
-    let Some(resolution) = resolution else {
-        tracing::debug!(%path, method = %method, "registry repository not found");
-        return Err(ApiError::from(Errors::name_unknown(Some(
-            serde_json::json!({ "path": path }),
-        ))));
-    };
-    let repo = resolution.repo;
-
-    // 3. Adapter lookup.
-    let Some(adapter) = state.plugins.lookup(&repo.module_id) else {
-        return Err(ApiError::from(Errors::unsupported(Some(serde_json::json!({
-            "moduleId": repo.module_id,
-        })))));
-    };
-
-    // 4. Route matching with transparent HEAD→GET fallback.
-    let routes = state.plugins.routes_for(&repo.module_id);
-    let rest = resolution.rest.trim_start_matches('/').to_owned();
-    let (matched, fell_back_to_get) = match registry::match_route(&routes, &method, &rest) {
-        Some(m) => (Some(m), false),
-        None if method == Method::HEAD => {
-            (registry::match_route(&routes, &Method::GET, &rest), true)
-        }
-        None => (None, false),
-    };
-    let Some(matched) = matched else {
-        return Err(ApiError::from(if adapter.capabilities().content_addressable {
-            Errors::name_unknown(None)
-        } else {
-            RegistryError::new(
-                StatusCode::NOT_FOUND,
-                RegistryErrorCode::NotFound,
-                "no matching registry route",
-            )
-        }));
-    };
-
-    let record_outcome = |status_code: u16, outcome: RegistryOutcome| {
-        observability::record_registry_request(observability::RegistryRequestAttrs {
-            method: method.as_str().to_owned(),
-            module_id: repo.module_id.clone(),
-            repo_kind: repo.kind.to_string(),
-            handler: Some(matched.entry.handler_id.to_owned()),
-            route: Some(matched.entry.pattern.to_owned()),
-            status_code,
-            outcome,
-        });
-    };
-
-    // 5. Authorization; param-schema rejections surface as RegistryError first.
-    let ctx = build_ctx(&state, &repo, principal.clone())?;
-
-    let permission = match adapter.required_permission(&method, &matched, &ctx) {
-        Ok(permission) => permission,
-        Err(err) => {
-            let response = module_envelope_response(adapter.as_ref(), &err);
-            record_outcome(response.status().as_u16(), RegistryOutcome::Error);
+    let target = resolve_dispatch_target(&state, &path, &method).await?;
+    let ctx = build_ctx(&state, &target.repo, principal.clone())?;
+    let ctx = match authorize_dispatch(&auth, principal.clone(), &method, &target, ctx).await {
+        Ok(ctx) => ctx,
+        Err((response, outcome)) => {
+            let status = response.status().as_u16();
+            record_dispatch_outcome(&method, &target, status, outcome);
             return Ok(response);
         }
     };
-
-    let resource = permission.to_resource_ref(Some(repo.name.as_str()));
-    let decision = (ctx.authorize)(permission.action, Some(resource)).await;
-    if !decision.allowed {
-        let status_num = auth_status_for_denial(decision.code);
-        let bearer_error = auth.registry_auth_failure.map(|f: RegistryAuthFailure| f.as_str());
-        if (status_num == 401 || decision.code == Some(DenialCode::InsufficientScope))
-            && let Some(challenge) = adapter.auth_challenge(&permission, &ctx)
-        {
-            let response = module_envelope_response(
-                adapter.as_ref(),
-                &RegistryError::new(
-                    StatusCode::from_u16(challenge.status).unwrap_or(StatusCode::UNAUTHORIZED),
-                    RegistryErrorCode::Unauthorized,
-                    decision.reason.clone().unwrap_or_else(|| "authentication required".to_owned()),
-                ),
-            );
-            record_outcome(response.status().as_u16(), RegistryOutcome::Denied);
-            return Ok(response);
-        }
-        let code = if status_num == 401 {
-            RegistryErrorCode::Unauthorized
-        } else {
-            RegistryErrorCode::Denied
-        };
-        let message = decision.reason.clone().unwrap_or_else(|| {
-            if status_num == 401 {
-                "authentication required".to_owned()
-            } else {
-                "access denied".to_owned()
-            }
-        });
-        let response = module_envelope_response(
-            adapter.as_ref(),
-            &RegistryError::new(
-                StatusCode::from_u16(status_num).unwrap_or(StatusCode::FORBIDDEN),
-                code,
-                message,
-            ),
-        );
-        record_outcome(response.status().as_u16(), RegistryOutcome::Denied);
-        let _ = bearer_error;
-        return Ok(response);
-    }
-
-    // 6. Dispatch by repository kind.
-    let services = state.services.clone();
-    let dispatched: http::Response<axum::body::Body> = {
-        let fut: Pin<Box<dyn Future<Output = http::Response<axum::body::Body>> + Send>> =
+    let dispatched = {
+        let future: Pin<Box<dyn Future<Output = http::Response<axum::body::Body>> + Send>> =
             Box::pin(registry_platform::dispatch_by_repo_kind(
-                services.clone(),
-                repo.kind,
-                Arc::clone(&adapter),
-                matched.clone(),
+                state.services.clone(),
+                target.repo.kind,
+                Arc::clone(&target.adapter),
+                target.matched.clone(),
                 request,
                 ctx,
             ));
-        fut.await
+        future.await
     };
-
-    let dispatched_status = dispatched.status().as_u16();
-    let outcome =
-        if dispatched_status < 400 { RegistryOutcome::Ok } else { RegistryOutcome::Error };
-    record_outcome(dispatched_status, outcome);
-
-    // 7. HEAD body strip + gzip.
-    let stripped = strip_body_for_fallback_head(&method, fell_back_to_get, into_axum(dispatched));
-    let cache_scope = [
-        repo.id.to_string(),
-        repo.mount_path.clone(),
-        matched.entry.pattern.to_owned(),
-        compression_principal_scope(&principal),
-    ]
-    .join("\n");
-    let (parts, body) = stripped.into_parts();
-    let bytes = axum::body::to_bytes(
-        body,
-        usize::try_from(state.env.registry.max_upload_bytes.max(64 * 1024)).unwrap_or(usize::MAX),
-    )
-    .await
-    .unwrap_or_default();
-    let compressed: Response = {
-        let fut: Pin<Box<dyn Future<Output = Response> + Send>> =
-            Box::pin(compression::compress_registry_response(
-                &method,
-                parts.status,
-                &parts.headers,
-                bytes,
-                adapter.as_ref(),
-                matched.entry.handler_id,
-                &cache_scope,
-                &state.compression_cache,
-            ));
-        fut.await
-    };
-    Ok(compressed)
+    let status = dispatched.status().as_u16();
+    let outcome = if status < 400 { RegistryOutcome::Ok } else { RegistryOutcome::Error };
+    record_dispatch_outcome(&method, &target, status, outcome);
+    Ok(compress_dispatch_response(&state, &method, principal.as_ref(), &target, dispatched).await)
 }
-
 fn into_axum(response: http::Response<axum::body::Body>) -> Response {
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::challenge_header;
+
+    #[test]
+    fn bearer_challenge_preserves_realm_and_appends_protocol_error() {
+        let base = r#"Bearer realm="https://registry.test/token",service="hootifactory""#;
+        assert_eq!(challenge_header(base, None), base);
+        assert_eq!(
+            challenge_header(base, Some("insufficient_scope")),
+            format!(r#"{base},error="insufficient_scope""#)
+        );
+    }
 }

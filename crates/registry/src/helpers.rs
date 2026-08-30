@@ -231,6 +231,7 @@ pub async fn serve_registry_blob(
             digest: opts.digest,
             content_type: opts.content_type,
             download_filename: opts.download_filename,
+            byte_range: None,
             extra_headers,
             blocked_response: opts.blocked.unwrap_or_else(blocked_by_scan_policy),
             not_modified_response: not_modified,

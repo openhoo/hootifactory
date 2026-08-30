@@ -105,9 +105,9 @@ pub(crate) fn storage_stream_into_registry(
 /// Takes `&mut PgConnection` (a transaction derefs to it) so multiple calls can
 /// share one connection/transaction.
 pub async fn lock_digest_tx(conn: &mut PgConnection, digest: &str) -> DataResult<()> {
-    sqlx::query_scalar::<_, i64>("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(digest)
-        .fetch_one(&mut *conn)
+        .execute(&mut *conn)
         .await
         .map_err(|e| internal("advisory lock", e))?;
     Ok(())
@@ -415,7 +415,7 @@ pub async fn commit_uploaded_blob_ref_tx(
 /// Stream into a fresh staging key, then promote to the CAS key once the digest
 /// is known (platform-side counterpart of the store's staged-upload design;
 /// mirrors TS `blobStore.putStream` end-to-end behavior including dedup).
-async fn cas_put_stream(
+pub(crate) async fn cas_put_stream(
     storage: &dyn BlobStore,
     stream: ByteStream,
     expected_digest: Option<String>,
@@ -424,7 +424,15 @@ async fn cas_put_stream(
     let result = storage
         .put_stream(&staging_key, registry_stream_into_aws(stream), expected_digest.as_deref())
         .await
-        .map_err(|e| internal("cas put", e))?;
+        .map_err(|e| match e {
+            storage::StorageError::DigestMismatch { expected, actual } => Errors::digest_invalid(
+                Some(serde_json::json!({ "expected": expected, "actual": actual })),
+            ),
+            storage::StorageError::InvalidDigest(reason) => {
+                Errors::digest_invalid(Some(serde_json::json!({ "reason": reason })))
+            }
+            other => internal("cas put", other),
+        })?;
     let cas_key = cas_storage_key(&result.digest)?;
     let deduped = match storage.stat(&cas_key).await {
         Ok(stat) => stat.is_some(),

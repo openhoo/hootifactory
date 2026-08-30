@@ -1,0 +1,12 @@
+{% extends "app_shell.html" %}
+{% block title %}New repository — Hootifactory{% endblock %}
+{% block page %}
+<div class="page-head">
+  <div class="page-title">
+    <h1>New repository</h1>
+    <p>Pick a registry format, then name your repository. Proxy and virtual types depend on the format's capabilities.</p>
+  </div>
+</div>
+
+{% include "partials/repo_form.html" %}
+{% endblock %}

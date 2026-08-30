@@ -2,11 +2,10 @@
 //! TypeScript `packages/registry-*` plugin packages).
 //!
 //! Layout mirrors docs/ARCHITECTURE-RUST.md §2: one module per format under
-//! `formats/`, grouped into disjoint families; the frozen static manifest
-//! binding ids/aliases to constructors lives in [`manifest`].
+//! `formats/`, grouped into disjoint families. The frozen static manifest
+//! binding ids/aliases to constructors lives in `registry-runtime`.
 
 pub mod formats;
-pub mod manifest;
 
 /// Compiles a regex whose pattern is a compile-time literal and therefore
 /// cannot fail to parse. Panics only on programmer error in the literal.

@@ -295,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn guards_reject_unknown_values() {
+    fn guards_reject_unknown_repository_values() {
         assert_eq!("hosted".parse::<RepoKind>().ok(), Some(RepoKind::Hosted));
         assert_eq!("mirror".parse::<RepoKind>().err().map(|e| e.value), Some("mirror".to_owned()));
         assert!("public".parse::<Visibility>().is_ok());
@@ -306,6 +306,10 @@ mod tests {
         assert!("deleted".parse::<BlobState>().is_err());
         assert!("committed".parse::<UploadState>().is_ok());
         assert!("expired".parse::<UploadState>().is_err());
+    }
+
+    #[test]
+    fn guards_reject_unknown_policy_and_auth_values() {
         assert!("success".parse::<AuditResult>().is_ok());
         assert!("partial".parse::<AuditResult>().is_err());
         assert!("retention".parse::<PolicyName>().is_ok());

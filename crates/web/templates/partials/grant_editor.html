@@ -1,0 +1,22 @@
+<div class="form-row grant-row" style="align-items:flex-start;">
+  <label class="field" style="width:200px;"><span>Permission</span>
+    <select class="input" name="perm_key[]">
+      <option value="" {% if g.permission.is_empty() %}selected{% endif %}>— remove —</option>
+      {% for p in assignable_permissions %}
+      <option value="{{ p }}" {% if g.permission == *p %}selected{% endif %}>{{ p }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field" style="width:150px;"><span>Repo pattern</span>
+    <input class="input mono" name="repo_pattern[]" value="{{ g.repository }}">
+  </label>
+  <label class="field" style="width:130px;"><span>Pkg pattern</span>
+    <input class="input mono" name="package_pattern[]" value="{{ g.package }}">
+  </label>
+  <label class="field" style="width:130px;"><span>Artifact pattern</span>
+    <input class="input mono" name="artifact_pattern[]" value="{{ g.artifact }}">
+  </label>
+  <label class="field" style="width:110px;"><span>Policy</span>
+    <input class="input mono" name="policy_pattern[]" value="{{ g.policy }}">
+  </label>
+</div>

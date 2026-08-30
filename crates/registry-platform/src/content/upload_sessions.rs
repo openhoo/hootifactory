@@ -130,7 +130,7 @@ async fn assert_staging_budget(
     use crate::governance::quota::{assert_storage_quota_row_allows, lock_org_quota_tx};
     let quota = lock_org_quota_tx(&mut *conn, org_id).await?;
     let others: (i64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(us.offset_bytes), 0) FROM upload_sessions us \
+        "SELECT COALESCE(SUM(us.offset_bytes)::bigint, 0) FROM upload_sessions us \
          INNER JOIN repositories r ON r.id = us.repository_id \
          WHERE r.org_id = $1 AND us.state = 'open' AND us.id <> $2",
     )
@@ -255,8 +255,20 @@ pub async fn upload_session_complete_chunked(
         return Err(upload_unknown(session_id));
     }
 
+    if let ChunkedCompletion::Uploaded { expected_offset_bytes, expected_multipart, .. } =
+        &completion
+        && (row.offset_bytes != *expected_offset_bytes
+            || row.multipart.as_deref() != expected_multipart.as_deref())
+    {
+        return Err(Errors::blob_upload_invalid(Some(serde_json::json!({
+            "reason": "upload session changed while finalizing",
+            "expectedOffset": expected_offset_bytes,
+            "actualOffset": row.offset_bytes,
+        }))));
+    }
+
     let stored = match &completion {
-        ChunkedCompletion::Uploaded { put, media_type, kind, blob_scope } => Some(
+        ChunkedCompletion::Uploaded { put, media_type, kind, blob_scope, .. } => Some(
             commit_uploaded_blob_ref_tx(
                 &mut tx,
                 storage,
@@ -273,7 +285,7 @@ pub async fn upload_session_complete_chunked(
     };
 
     let final_offset = match completion {
-        ChunkedCompletion::Uploaded { .. } => row.offset_bytes,
+        ChunkedCompletion::Uploaded { put, .. } => put.size,
         ChunkedCompletion::FinalizeOffset { offset_bytes } => offset_bytes,
     };
     let updated = sqlx::query(

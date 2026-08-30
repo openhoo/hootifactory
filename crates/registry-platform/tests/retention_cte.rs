@@ -32,9 +32,121 @@ fn test_db_config(url: &str) -> config::DatabaseConfig {
 
 const EXTRACT_NONE: fn(&serde_json::Value) -> Vec<String> = |_| vec![];
 
+struct Fixture {
+    org_id: uuid::Uuid,
+    repo_id: uuid::Uuid,
+    package_id: uuid::Uuid,
+    version_ids: Vec<uuid::Uuid>,
+}
+
+async fn create_fixture(db: &db::Db) -> Fixture {
+    let fixture_id = uuid::Uuid::new_v4().simple().to_string();
+    let org_slug = format!("retention-it-{fixture_id}");
+    let repo_name = format!("retention-repo-{fixture_id}");
+    let (org_id,) = sqlx::query_as(
+        "INSERT INTO organizations (slug, display_name) VALUES ($1, 'Retention IT') RETURNING id",
+    )
+    .bind(org_slug)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    let (repo_id,) = sqlx::query_as(
+        "INSERT INTO repositories (org_id, name, module_id, mount_path, storage_prefix) \
+         VALUES ($1, $2, 'npm', $3, $1::text) RETURNING id",
+    )
+    .bind(org_id)
+    .bind(&repo_name)
+    .bind(format!("npm/{repo_name}"))
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    let (package_id,) = sqlx::query_as(
+        "INSERT INTO packages (org_id, repository_id, name) \
+         VALUES ($1, $2, 'ret-pkg') RETURNING id",
+    )
+    .bind(org_id)
+    .bind(repo_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    let mut version_ids = Vec::new();
+    for i in 0..5u32 {
+        let (id,) = sqlx::query_as(
+            "INSERT INTO package_versions \
+                 (org_id, package_id, version, metadata, size_bytes, created_at) \
+             VALUES ($1, $2, $3, '{}', 0, now() + ($4 * interval '1 second')) RETURNING id",
+        )
+        .bind(org_id)
+        .bind(package_id)
+        .bind(format!("1.0.{i}"))
+        .bind(i64::from(i))
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        version_ids.push(id);
+    }
+    sqlx::query("INSERT INTO version_tags (package_id, tag, version_id) VALUES ($1, 'latest', $2)")
+        .bind(package_id)
+        .bind(version_ids[4])
+        .execute(db.pool())
+        .await
+        .unwrap();
+    Fixture { org_id, repo_id, package_id, version_ids }
+}
+
+async fn assert_retention_state(db: &db::Db, fixture: &Fixture) {
+    let live: Vec<(String,)> = sqlx::query_as(
+        "SELECT version FROM package_versions \
+         WHERE package_id = $1 AND deleted_at IS NULL ORDER BY version",
+    )
+    .bind(fixture.package_id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    let names: std::collections::BTreeSet<String> = live.into_iter().map(|(v,)| v).collect();
+    assert_eq!(names, ["1.0.3".to_owned(), "1.0.4".to_owned()].into_iter().collect());
+
+    let latest: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT latest_version FROM packages WHERE id = $1")
+            .bind(fixture.package_id)
+            .fetch_optional(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(latest.and_then(|(version,)| version), Some("1.0.4".to_owned()));
+    let tag: Option<(String,)> = sqlx::query_as(
+        "SELECT pv.version FROM version_tags vt \
+         JOIN package_versions pv ON pv.id = vt.version_id \
+         WHERE vt.package_id = $1 AND vt.tag = 'latest'",
+    )
+    .bind(fixture.package_id)
+    .fetch_optional(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(tag.map(|(version,)| version), Some("1.0.4".to_owned()));
+}
+
+async fn delete_fixture(db: &db::Db, fixture: Fixture) {
+    sqlx::query("DELETE FROM packages WHERE id = $1")
+        .bind(fixture.package_id)
+        .execute(db.pool())
+        .await
+        .ok();
+    sqlx::query("DELETE FROM repositories WHERE id = $1")
+        .bind(fixture.repo_id)
+        .execute(db.pool())
+        .await
+        .ok();
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(fixture.org_id)
+        .execute(db.pool())
+        .await
+        .ok();
+}
+
 #[tokio::test]
 async fn retention_prunes_beyond_keep_last_n_and_recreates_latest() {
     let Some(db) = connect().await else { return };
+    let fixture = create_fixture(&db).await;
     // GC deletes are exercised elsewhere; retention only needs a BlobStore
     // handle, and the S3 store is constructible without network I/O.
     let storage: std::sync::Arc<dyn storage::BlobStore> = std::sync::Arc::new(
@@ -50,114 +162,20 @@ async fn retention_prunes_beyond_keep_last_n_and_recreates_latest() {
         .expect("offline S3 store constructs"),
     );
 
-    let org: (uuid::Uuid,) = sqlx::query_as(
-        "INSERT INTO organizations (slug, display_name) VALUES ('retention-it', 'Retention IT') \
-         ON CONFLICT (slug) DO UPDATE SET updated_at = now() RETURNING id",
+    assert_eq!(fixture.version_ids.len(), 5);
+    let pruned = registry_platform::apply_retention(
+        &db,
+        storage.as_ref(),
+        fixture.repo_id,
+        2,
+        &EXTRACT_NONE,
+        0,
     )
-    .fetch_one(db.pool())
     .await
     .unwrap();
-    let org_id = org.0;
-
-    let repo: (uuid::Uuid,) = sqlx::query_as(
-        "INSERT INTO repositories (org_id, name, module_id, mount_path, storage_prefix) \
-         VALUES ($1, 'retention-repo', 'npm', 'npm/retention-repo', $1::text) RETURNING id",
-    )
-    .bind(org_id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    let repo_id = repo.0;
-
-    let pkg: (uuid::Uuid,) = sqlx::query_as(
-        "INSERT INTO packages (org_id, repository_id, name) VALUES ($1, $2, 'ret-pkg') RETURNING id",
-    )
-    .bind(org_id)
-    .bind(repo_id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    let pkg_id = pkg.0;
-
-    // Five versions, distinct created_at ordering.
-    let mut version_ids = Vec::new();
-    for i in 0..5u32 {
-        let id: (uuid::Uuid,) = sqlx::query_as(
-            "INSERT INTO package_versions (org_id, package_id, version, metadata, size_bytes, created_at) \
-             VALUES ($1, $2, $3, '{}', 0, now() - ($4 || ' seconds')::interval) RETURNING id",
-        )
-        .bind(org_id)
-        .bind(pkg_id)
-        .bind(format!("1.0.{i}"))
-        .bind(i.to_string())
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        version_ids.push(id.0);
-    }
-    // Tag v1.0.4 as `latest`.
-    sqlx::query("INSERT INTO version_tags (package_id, tag, version_id) VALUES ($1, 'latest', $2)")
-        .bind(pkg_id)
-        .bind(version_ids[4])
-        .execute(db.pool())
-        .await
-        .unwrap();
-
-    let pruned =
-        registry_platform::apply_retention(&db, storage.as_ref(), repo_id, 2, &EXTRACT_NONE, 0)
-            .await
-            .unwrap();
 
     assert_eq!(pruned, 3, "five versions minus keepLastN=2");
-
-    let live: Vec<(String,)> =
-        sqlx::query_as("SELECT version FROM package_versions WHERE package_id = $1 AND deleted_at IS NULL ORDER BY version")
-            .bind(pkg_id)
-            .fetch_all(db.pool())
-            .await
-            .unwrap();
-    let names: std::collections::BTreeSet<String> = live.into_iter().map(|(v,)| v).collect();
-    assert_eq!(names, ["1.0.3".to_owned(), "1.0.4".to_owned()].into_iter().collect());
-
-    // latest_version denormalization re-points at the newest survivor.
-    let latest: Vec<(Option<String>,)> =
-        sqlx::query_as("SELECT latest_version FROM packages WHERE id = $1")
-            .bind(pkg_id)
-            .fetch_all(db.pool())
-            .await
-            .unwrap();
-    assert_eq!(latest.into_iter().flat_map(|(v,)| v).next(), Some("1.0.4".to_owned()));
-
-    // The pruned-away `latest` tag was recreated on the newest survivor.
-    let tag: Option<(String,)> = sqlx::query_as(
-        "SELECT vt.version FROM version_tags vt WHERE vt.package_id = $1 AND vt.tag = 'latest'",
-    )
-    .bind(pkg_id)
-    .fetch_optional(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(tag.map(|(v,)| v), Some("1.0.4".to_owned()));
-
-    // Artifact counter refunded by the prune count.
-    let _quota: Option<(i64,)> = sqlx::query_as(
-        "SELECT used_artifacts FROM quotas WHERE org_id = $1 AND repository_id IS NULL",
-    )
-    .bind(org_id)
-    .fetch_optional(db.pool())
-    .await
-    .unwrap();
-
-    // Cleanup fixtures.
-    sqlx::query("DELETE FROM packages WHERE id = $1").bind(pkg_id).execute(db.pool()).await.ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
-        .bind(repo_id)
-        .execute(db.pool())
-        .await
-        .ok();
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
-        .bind(org_id)
-        .execute(db.pool())
-        .await
-        .ok();
+    assert_retention_state(&db, &fixture).await;
+    delete_fixture(&db, fixture).await;
     drop(EnqueueScanInput::default());
 }

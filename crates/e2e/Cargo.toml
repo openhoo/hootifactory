@@ -1,0 +1,28 @@
+[package]
+name = "e2e"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+reqwest = { workspace = true, features = ["blocking", "cookies"] }
+serde_json.workspace = true
+uuid.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+
+# Test-only conveniences shared by every spec file under tests/.
+[dev-dependencies]
+registries.workspace = true
+flate2.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+md-5 = "0.10"
+base64.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

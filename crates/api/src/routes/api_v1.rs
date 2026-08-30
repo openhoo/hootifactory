@@ -190,6 +190,10 @@ fn op(id: &str, method: &str, summary: &str, tag: &str) -> serde_json::Value {
     serde_json::json!({ method: { "operationId": id, "summary": summary, "tags": [tag] } })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative OpenAPI path catalog is clearer as one ordered object"
+)]
 fn openapi_paths() -> serde_json::Value {
     let mut paths = serde_json::Map::new();
     let mut add = |path: &str, value: serde_json::Value| {
@@ -345,48 +349,47 @@ fn openapi_paths() -> serde_json::Value {
 // ---- router -----------------------------------------------------------------
 
 /// Assemble the `/api/v1` route group (`registerApiV1*Routes`).
-#[allow(clippy::too_many_lines)]
 pub fn api_v1_router() -> axum::Router<AppState> {
     use axum::routing::{delete, get as r_get, patch, post};
     axum::Router::new()
         .route("/me", r_get(me_handler))
         .route("/permissions", r_get(permissions))
         .route("/users", r_get(users_list).post(users_create))
-        .route("/users/:userId", patch(users_update))
-        .route("/users/:userId/active", post(users_active))
-        .route("/users/:userId/password", post(users_password))
+        .route("/users/{userId}", patch(users_update))
+        .route("/users/{userId}/active", post(users_active))
+        .route("/users/{userId}/password", post(users_password))
         .route("/orgs", r_get(orgs_list).post(orgs_create))
-        .route("/orgs/:orgId", r_get(orgs_get))
-        .route("/orgs/:orgId/repositories", r_get(org_repos_list).post(org_repos_create))
-        .route("/orgs/:orgId/memberships", r_get(memberships_list).post(memberships_add))
-        .route("/orgs/:orgId/memberships/:userId", delete(memberships_remove))
-        .route("/orgs/:orgId/groups", r_get(groups_list).post(groups_create))
-        .route("/orgs/:orgId/groups/:groupId", patch(groups_update).delete(groups_delete))
+        .route("/orgs/{orgId}", r_get(orgs_get))
+        .route("/orgs/{orgId}/repositories", r_get(org_repos_list).post(org_repos_create))
+        .route("/orgs/{orgId}/memberships", r_get(memberships_list).post(memberships_add))
+        .route("/orgs/{orgId}/memberships/{userId}", delete(memberships_remove))
+        .route("/orgs/{orgId}/groups", r_get(groups_list).post(groups_create))
+        .route("/orgs/{orgId}/groups/{groupId}", patch(groups_update).delete(groups_delete))
         .route(
-            "/orgs/:orgId/groups/:groupId/members",
+            "/orgs/{orgId}/groups/{groupId}/members",
             r_get(group_members_list).post(group_members_add),
         )
-        .route("/orgs/:orgId/groups/:groupId/members/:userId", delete(group_members_remove))
+        .route("/orgs/{orgId}/groups/{groupId}/members/{userId}", delete(group_members_remove))
         .route(
-            "/orgs/:orgId/groups/:groupId/permissions",
+            "/orgs/{orgId}/groups/{groupId}/permissions",
             r_get(group_permissions_list).put(group_permissions_replace),
         )
-        .route("/orgs/:orgId/tokens", r_get(tokens_list).post(tokens_create))
-        .route("/orgs/:orgId/tokens/:tokenId", delete(tokens_revoke))
-        .route("/tokens/:tokenId", r_get(tokens_get))
-        .route("/tokens/:tokenId/rotate", post(tokens_rotate))
-        .route("/orgs/:orgId/scan-policies", post(scan_policies_upsert))
-        .route("/orgs/:orgId/quota", r_get(quota_get).post(quota_set))
-        .route("/repositories/:repoId", r_get(repo_detail))
-        .route("/repositories/:repoId/packages", r_get(repo_packages))
-        .route("/repositories/:repoId/artifacts", r_get(repo_artifacts))
-        .route("/repositories/:repoId/assets", r_get(repo_assets))
-        .route("/repositories/:repoId/upstreams", post(repo_upstreams_add))
-        .route("/repositories/:repoId/members", post(repo_members_add))
-        .route("/repositories/:repoId/retention/apply", post(repo_retention_apply))
-        .route("/packages/:packageId/versions", r_get(package_versions))
-        .route("/packages/:packageId/versions/:version", r_get(package_version_detail))
-        .route("/artifacts/:artifactId/findings", r_get(artifact_findings))
+        .route("/orgs/{orgId}/tokens", r_get(tokens_list).post(tokens_create))
+        .route("/orgs/{orgId}/tokens/{tokenId}", delete(tokens_revoke))
+        .route("/tokens/{tokenId}", r_get(tokens_get))
+        .route("/tokens/{tokenId}/rotate", post(tokens_rotate))
+        .route("/orgs/{orgId}/scan-policies", post(scan_policies_upsert))
+        .route("/orgs/{orgId}/quota", r_get(quota_get).post(quota_set))
+        .route("/repositories/{repoId}", r_get(repo_detail))
+        .route("/repositories/{repoId}/packages", r_get(repo_packages))
+        .route("/repositories/{repoId}/artifacts", r_get(repo_artifacts))
+        .route("/repositories/{repoId}/assets", r_get(repo_assets))
+        .route("/repositories/{repoId}/upstreams", post(repo_upstreams_add))
+        .route("/repositories/{repoId}/members", post(repo_members_add))
+        .route("/repositories/{repoId}/retention/apply", post(repo_retention_apply))
+        .route("/packages/{packageId}/versions", r_get(package_versions))
+        .route("/packages/{packageId}/versions/{version}", r_get(package_version_detail))
+        .route("/artifacts/{artifactId}/findings", r_get(artifact_findings))
         .route("/registry-modules", r_get(registry_modules))
         .route("/openapi.json", r_get(openapi_json))
         .route("/docs", r_get(docs_page))
@@ -829,7 +832,6 @@ fn grant_dto_json(grant: &db::PermissionGrantRow) -> serde_json::Value {
 }
 
 /// `tokenDto` (api-v1-dto.ts): system.admin grants can never occur on tokens.
-#[allow(clippy::too_many_lines)]
 // The fallback permission is guaranteed grantable by the types crate; the
 // expect documents that invariant and cannot fire.
 #[allow(clippy::expect_used)]
@@ -2376,27 +2378,19 @@ async fn repo_members_add(
     {
         return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "member repository not found");
     }
-    for (condition, message) in [
-        (member.id == repo.id, "virtual repositories cannot include themselves"),
-        (
-            member.org_id != repo.org_id,
-            "virtual repository members must belong to the same organization",
-        ),
-        (
-            member.module_id != repo.module_id,
-            "virtual repository members must use the same registry module",
-        ),
-        (
-            member.kind != db::RepoKind::Hosted,
-            "virtual repository members must be hosted repositories",
-        ),
-    ] {
-        if condition {
-            return error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", message);
-        }
+    if let Some(message) = invalid_virtual_member(&repo, &member) {
+        return error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", message);
     }
     let position = i32::try_from(body.position.map_or(0, |p| p.0)).unwrap_or(0);
-    match bridge::add_virtual_member(&state.db, repo.id, member_repo_id, position).await {
+    match bridge::add_virtual_member(
+        &state.db,
+        repo.id,
+        member_repo_id,
+        position,
+        state.env.registry.max_virtual_members,
+    )
+    .await
+    {
         Ok(()) => {
             audit_success_here(
                 &state,
@@ -2420,6 +2414,23 @@ async fn repo_members_add(
             "virtual repository member must belong to the same organization and module",
         ),
         Err(bridge::VirtualMemberError::Db(err)) => internal(err),
+    }
+}
+
+fn invalid_virtual_member(
+    virtual_repo: &db::RepositoryRow,
+    member: &db::RepositoryRow,
+) -> Option<&'static str> {
+    if member.id == virtual_repo.id {
+        Some("virtual repositories cannot include themselves")
+    } else if member.org_id != virtual_repo.org_id {
+        Some("virtual repository members must belong to the same organization")
+    } else if member.module_id != virtual_repo.module_id {
+        Some("virtual repository members must use the same registry module")
+    } else if member.kind != db::RepoKind::Hosted {
+        Some("virtual repository members must be hosted repositories")
+    } else {
+        None
     }
 }
 

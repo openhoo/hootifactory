@@ -65,11 +65,13 @@ async fn org_for_tests(database: &db::Db, slug: &str) -> uuid::Uuid {
 }
 
 async fn test_user(database: &db::Db, email: &str, password: &str) -> db::UserRow {
+    let (local, domain) = email.split_once('@').unwrap_or((email, "example.test"));
+    let unique_email = format!("{local}-{}@{domain}", short_uuid());
     auth::create_local_user(
         database,
         &auth::CreateLocalUserInput {
             username: format!("it-{}", short_uuid()),
-            email: email.to_owned(),
+            email: unique_email,
             password: password.to_owned(),
             display_name: None,
         },

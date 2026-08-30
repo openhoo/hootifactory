@@ -90,16 +90,20 @@ fn password_reset_payload(delivery_key: &str, with_telemetry: bool) -> serde_jso
     payload
 }
 
-async fn cleanup(db: &Db) {
-    sqlx::query("DELETE FROM email_deliveries WHERE delivery_key LIKE 'it-mail-worker-%'")
-        .execute(db.pool())
-        .await
-        .expect("cleanup deliveries");
-    sqlx::query("DELETE FROM queue_jobs WHERE name = $1 AND payload->>'deliveryKey' LIKE 'it-mail-worker-%'")
-        .bind(EMAIL_SEND)
-        .execute(db.pool())
-        .await
-        .expect("cleanup jobs");
+async fn cleanup(db: &Db, keys: &[&str]) {
+    for key in keys {
+        sqlx::query("DELETE FROM email_deliveries WHERE delivery_key = $1")
+            .bind(key)
+            .execute(db.pool())
+            .await
+            .expect("cleanup delivery");
+        sqlx::query("DELETE FROM queue_jobs WHERE name = $1 AND payload->>'deliveryKey' = $2")
+            .bind(EMAIL_SEND)
+            .bind(key)
+            .execute(db.pool())
+            .await
+            .expect("cleanup job");
+    }
 }
 
 async fn sent_at_of(db: &Db, key: &str) -> Option<Option<chrono::DateTime<chrono::Utc>>> {
@@ -113,7 +117,6 @@ async fn sent_at_of(db: &Db, key: &str) -> Option<Option<chrono::DateTime<chrono
 #[tokio::test]
 async fn handler_round_trip_claims_sends_and_confirms_once() {
     let Some(db) = migrate_or_skip().await else { return };
-    cleanup(&db).await;
     let worker = worker_for(&db);
     let key = unique_key("roundtrip");
 
@@ -172,7 +175,7 @@ async fn handler_round_trip_claims_sends_and_confirms_once() {
     assert!(err.to_string().contains("is pending on another worker"), "unexpected error: {err}");
     assert!(sent_at_of(&db, &pending_key).await.unwrap().is_none());
 
-    cleanup(&db).await;
+    cleanup(&db, &[&key, &pending_key]).await;
 }
 
 #[tokio::test]
@@ -197,7 +200,6 @@ async fn malformed_payload_fails_readably_without_touching_the_ledger() {
 #[tokio::test]
 async fn queue_loop_completes_enqueued_email_jobs_end_to_end() {
     let Some(db) = migrate_or_skip().await else { return };
-    cleanup(&db).await;
 
     let queue = Queue::new(db.clone()).await.expect("queue init");
     let key = unique_key("loop");
@@ -235,5 +237,5 @@ async fn queue_loop_completes_enqueued_email_jobs_end_to_end() {
 
     queue.stop().await;
     loop_task.await.expect("join worker loop").expect("worker result");
-    cleanup(&db).await;
+    cleanup(&db, &[&key]).await;
 }

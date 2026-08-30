@@ -766,25 +766,33 @@ pub fn go_upload_success_response(module_name: &str, version: &str) -> RegistryR
 }
 
 /// `buildGoPublishedMetadata`.
-pub fn build_go_published_metadata(mod_text: &str, time: &str, digest: &str) -> Value {
+pub fn build_go_published_metadata(
+    mod_text: &str,
+    time: &str,
+    digest: &str,
+    zip_size: usize,
+) -> Value {
     json!({
         "mod": mod_text,
         "time": time,
         "zipDigest": digest,
+        "zipSize": zip_size,
     })
 }
 
 async fn extract_upload_form(
     req_body: Body,
+    content_type: Option<http::HeaderValue>,
 ) -> Result<(HashMapLikeFields, Option<Vec<u8>>), UploadParseFailure> {
     use axum::extract::FromRequest;
     use axum::extract::multipart::Multipart;
 
-    let request = http::Request::builder()
-        .method(Method::PUT)
-        .uri("/")
-        .body(req_body)
-        .map_err(|_| UploadParseFailure::Error("invalid Go upload form"))?;
+    let mut builder = http::Request::builder().method(Method::PUT).uri("/");
+    if let Some(content_type) = content_type {
+        builder = builder.header(http::header::CONTENT_TYPE, content_type);
+    }
+    let request =
+        builder.body(req_body).map_err(|_| UploadParseFailure::Error("invalid Go upload form"))?;
     let mut multipart = Multipart::from_request(request, &())
         .await
         .map_err(|_| UploadParseFailure::Error("invalid Go upload form"))?;
@@ -821,9 +829,10 @@ pub async fn handle_go_upload(
     module_name: &str,
     version_raw: &str,
     req_body: Body,
+    content_type: Option<http::HeaderValue>,
     ctx: &RequestCtx,
 ) -> RegistryResponse {
-    let (fields, zip_bytes) = match extract_upload_form(req_body).await {
+    let (fields, zip_bytes) = match extract_upload_form(req_body, content_type).await {
         Ok(parts) => parts,
         Err(failure) => {
             return json_status(StatusCode::BAD_REQUEST, &json!({ "error": failure.message() }));
@@ -858,7 +867,10 @@ pub async fn handle_go_upload(
     let version = plan.version.clone();
     let mod_text = plan.mod_text.clone();
     let metadata_time = plan.metadata_time.clone();
+    let zip_size = plan.zip_bytes.len();
     let scope = plan.scope.clone();
+    let success_module = module_name.to_string();
+    let success_version = plan.version.clone();
     let response = publish_immutable_version_blob_response(
         ctx,
         PublishImmutableVersionBlobInput {
@@ -874,7 +886,7 @@ pub async fn handle_go_upload(
                 asset: None,
             },
             metadata_fn: Arc::new(move |_stored: &registry::StoredBlob| {
-                build_go_published_metadata(&mod_text, &metadata_time, &_stored.digest)
+                build_go_published_metadata(&mod_text, &metadata_time, &_stored.digest, zip_size)
             }),
             size_bytes: plan.zip_bytes.len() as i64,
             scan: ScanTag {
@@ -904,7 +916,11 @@ pub async fn handle_go_upload(
                 }) as std::pin::Pin<Box<dyn Future<Output = bool> + Send>>
             })),
         },
-        None,
+        Some(Arc::new(move |_success| {
+            let module = success_module.clone();
+            let version = success_version.clone();
+            Box::pin(async move { go_upload_success_response(&module, &version) })
+        })),
         None,
     )
     .await;
@@ -1227,8 +1243,9 @@ impl RegistryPlugin for GoAdapter {
                     Err(err) => return registry_error_to_module_response(kind, &err),
                 };
                 let version = m.param("version").unwrap_or_default().to_string();
+                let content_type = req.headers().get(http::header::CONTENT_TYPE).cloned();
                 let body = std::mem::replace(req.body_mut(), Body::empty());
-                return handle_go_upload(&module, &version, body, &ctx).await;
+                return handle_go_upload(&module, &version, body, content_type, &ctx).await;
             }
             other => Err(RegistryError::new(
                 StatusCode::NOT_IMPLEMENTED,

@@ -5,7 +5,8 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use futures::stream::{self, StreamExt};
+use futures::future::join_all;
+use futures::stream::StreamExt;
 use scan_core::NormalizedFinding;
 
 use crate::error::ScanError;
@@ -208,13 +209,11 @@ where
         .map(|resolved| (resolved.plugin.id().to_owned(), resolved.config.clone(), resolved.plugin))
         .collect();
 
-    let results: Vec<(String, Result<Vec<NormalizedFinding>, ScanError>)> = stream::iter(attempts)
-        .map(|(id, config, plugin)| {
+    let results: Vec<(String, Result<Vec<NormalizedFinding>, ScanError>)> =
+        join_all(attempts.into_iter().map(|(id, config, plugin)| {
             let fut = run(plugin, config);
             async move { (id, fut.await) }
-        })
-        .buffer_unordered(usize::MAX)
-        .collect()
+        }))
         .await;
 
     let mut out = ScannerFanoutResult::default();

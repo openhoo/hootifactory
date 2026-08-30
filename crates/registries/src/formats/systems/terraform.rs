@@ -952,6 +952,10 @@ impl TerraformAdapter {
 
     /// `PUT /v1/modules/:namespace/:name/:system` — publish a module version
     /// archive (multipart manifest + archive).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear publish transaction keeps protocol ordering auditable"
+    )]
     async fn module_publish(
         &self,
         namespace: &str,
@@ -1283,6 +1287,10 @@ impl TerraformAdapter {
     /// platform zips plus a SHASUMS file (and optional signature). Every blob
     /// is stored with a ref before the authoritative commit so a rejected
     /// publish releases its orphans instead of leaking refs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear publish transaction keeps protocol ordering auditable"
+    )]
     async fn provider_publish(
         &self,
         namespace: &str,
@@ -1641,6 +1649,10 @@ impl RegistryPlugin for TerraformAdapter {
         vec![make(http::Method::GET), make(http::Method::HEAD)]
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive protocol route dispatch is clearer as one match"
+    )]
     async fn handle(
         &self,
         m: RouteMatch,

@@ -567,6 +567,10 @@ async fn collect_body(req: &mut RegistryRequest) -> Result<Bytes, RegistryError>
 /// Handle `POST /api/v1/gems` (`handleGemPush`): read the `.gem`, extract its
 /// gemspec, store immutably, commit the version under
 /// `<name>-<versionKey>` coordinates.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear upload transaction keeps protocol ordering auditable"
+)]
 pub async fn handle_gem_push(mut req: RegistryRequest, ctx: &RequestCtx) -> RegistryResponse {
     let bytes = match collect_body(&mut req).await {
         Ok(bytes) => bytes,

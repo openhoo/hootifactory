@@ -364,13 +364,8 @@ pub async fn authenticate_inner(
     state: &AppState,
     headers: &axum::http::HeaderMap,
     path: &str,
+    ip: &str,
 ) -> Result<AuthContext, ApiError> {
-    let ip = crate::request_ip::client_ip(
-        &state.env,
-        None, // socket peer address arrives via ConnectInfo when proxied directly
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
-    );
-
     match parse_authorization_header(headers.get("authorization").and_then(|v| v.to_str().ok())) {
         Some(ParsedAuthorizationHeader::Invalid) => {
             return Err(invalid_credentials());
@@ -382,7 +377,7 @@ pub async fn authenticate_inner(
             return authenticate_bearer(state, path, &token).await;
         }
         Some(ParsedAuthorizationHeader::Basic { username, password }) => {
-            return authenticate_basic(state, &username, &password, &ip).await;
+            return authenticate_basic(state, &username, &password, ip).await;
         }
         Some(ParsedAuthorizationHeader::BareToken { token }) => {
             if let Some((principal, source)) =
@@ -436,7 +431,8 @@ pub async fn authenticate(
 ) -> Result<Response, ApiError> {
     let headers = request.headers().clone();
     let path = request.uri().path().to_owned();
-    let context = authenticate_inner(&state, &headers, &path).await.inspect_err(|_err| {
+    let ip = crate::request_ip::request_client_ip(&state.env, &request);
+    let context = authenticate_inner(&state, &headers, &path, &ip).await.inspect_err(|_err| {
         tracing::warn!(
             method = %request.method(),
             path = request.uri().path(),
@@ -448,6 +444,7 @@ pub async fn authenticate(
     }
     request.extensions_mut().insert(context.auth_source);
     request.extensions_mut().insert(context.principal.clone());
+    request.extensions_mut().insert(context);
     Ok(next.run(request).await)
 }
 

@@ -3,7 +3,7 @@ name = "api"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "hooti-api"
@@ -30,7 +30,6 @@ sqlx = { workspace = true }
 email = { workspace = true }
 observability = { workspace = true }
 queue = { workspace = true }
-registries = { workspace = true }
 registry = { workspace = true }
 registry-platform = { workspace = true }
 registry-runtime = { workspace = true }
@@ -43,6 +42,7 @@ tower = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 types = { workspace = true }
+web = { workspace = true }
 uuid = { workspace = true }
 
 

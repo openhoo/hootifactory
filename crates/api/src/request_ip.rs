@@ -1,85 +1,22 @@
-//! Client IP resolution behind trusted proxies. Port of `apps/api/src/request-ip.ts`
-//! (`resolveClientIp` + `compileTrustedProxies`); the byte-level IP parsing
-//! leans on the standard library instead of hand-rolled parsers.
+//! Axum/config integration for shared trusted-proxy client IP resolution.
 
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::OnceLock;
 
+use axum::extract::ConnectInfo;
 use config::Env;
 
-/// Sentinel returned when no transport information is available
-/// (`UNKNOWN_CLIENT_IP`).
-pub const UNKNOWN_CLIENT_IP: &str = "unknown";
-
-/// One compiled trusted-proxy entry: a network address plus prefix length.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TrustedProxyRange {
-    addr: IpAddr,
-    prefix_bits: u8,
-}
-
-/// Compile operator-supplied trusted-proxy entries (plain IPs or CIDR ranges)
-/// once so per-request matching is a cheap prefix comparison. Entries that do
-/// not parse are skipped; `API_TRUSTED_PROXIES` is validated at startup, so a
-/// skip can only happen for hand-built lists in tests.
-#[must_use]
-pub fn compile_trusted_proxies(entries: &[String]) -> Vec<TrustedProxyRange> {
-    entries.iter().filter_map(|e| parse_proxy_range(e)).collect()
-}
+pub use hooti_core::client_ip::{
+    ClientIpSources, TrustedProxyRange, UNKNOWN_CLIENT_IP, compile_trusted_proxies,
+    resolve_client_ip,
+};
 
 fn env_trusted_proxies(env: &Env) -> &[TrustedProxyRange] {
     static CACHE: OnceLock<Vec<TrustedProxyRange>> = OnceLock::new();
-    // The cache is keyed to nothing: Env is constructed once per process and
-    // threaded everywhere, so the first caller's list is authoritative (same
-    // as the TS module-level memo).
     CACHE.get_or_init(|| compile_trusted_proxies(&env.api.trusted_proxies))
 }
 
-/// Sources for [`resolve_client_ip`] (`ClientIpSources`).
-#[derive(Debug, Clone)]
-pub struct ClientIpSources<'a> {
-    /// The transport-level peer address, if known.
-    pub peer_address: Option<&'a str>,
-    /// The raw `x-forwarded-for` header value, if present.
-    pub forwarded_for: Option<&'a str>,
-    pub trusted_proxies: &'a [TrustedProxyRange],
-}
-
-/// Resolve the client IP using the standard trusted-proxy algorithm:
-///
-/// - No peer address available: "unknown".
-/// - Peer is not a trusted proxy: the peer IS the client; `x-forwarded-for`
-///   is attacker-controlled input and is never consulted.
-/// - Peer is a trusted proxy: walk `x-forwarded-for` right-to-left, skipping
-///   trusted hops; the first untrusted address is the client. A malformed hop
-///   reached during the walk yields "unknown" rather than misattributing, and
-///   if every hop is trusted (or the header is absent) the peer is reported.
-#[must_use]
-pub fn resolve_client_ip(sources: &ClientIpSources<'_>) -> String {
-    let Some(peer) = parse_candidate(sources.peer_address) else {
-        return UNKNOWN_CLIENT_IP.to_owned();
-    };
-    if !is_trusted(peer, sources.trusted_proxies) {
-        return peer.to_string();
-    }
-
-    if let Some(header) = sources.forwarded_for.map(str::trim).filter(|h| !h.is_empty()) {
-        for hop in header.rsplit(',') {
-            let Some(candidate) = parse_candidate(Some(hop)) else {
-                return UNKNOWN_CLIENT_IP.to_owned();
-            };
-            if !is_trusted(candidate, sources.trusted_proxies) {
-                return candidate.to_string();
-            }
-        }
-    }
-    peer.to_string()
-}
-
-/// The client IP for a request: the direct socket peer, or the right-most
-/// untrusted `x-forwarded-for` hop when the peer is one of
-/// `API_TRUSTED_PROXIES`. Returns "unknown" when no transport information is
-/// available.
+/// Resolve client IP from explicit transport and forwarding sources.
 #[must_use]
 pub fn client_ip(env: &Env, peer_address: Option<&str>, forwarded_for: Option<&str>) -> String {
     resolve_client_ip(&ClientIpSources {
@@ -89,7 +26,19 @@ pub fn client_ip(env: &Env, peer_address: Option<&str>, forwarded_for: Option<&s
     })
 }
 
-/// `client_ip`, but "unknown" mapped to `None` for optional columns.
+/// Resolve the client IP directly from an Axum request.
+#[must_use]
+pub fn request_client_ip<B>(env: &Env, request: &axum::http::Request<B>) -> String {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(address)| address.ip().to_string());
+    let forwarded_for =
+        request.headers().get("x-forwarded-for").and_then(|value| value.to_str().ok());
+    client_ip(env, peer.as_deref(), forwarded_for)
+}
+
+/// `client_ip`, but the unknown sentinel mapped to `None`.
 #[must_use]
 pub fn client_ip_or_none(
     env: &Env,
@@ -100,81 +49,6 @@ pub fn client_ip_or_none(
         ip if ip == UNKNOWN_CLIENT_IP => None,
         ip => Some(ip),
     }
-}
-
-fn parse_proxy_range(entry: &str) -> Option<TrustedProxyRange> {
-    let entry = entry.trim();
-    if entry.is_empty() {
-        return None;
-    }
-    if let Some((addr, bits)) = entry.split_once('/') {
-        let addr: IpAddr = addr.trim().parse().ok()?;
-        let bits = bits.trim().parse::<u8>().ok()?;
-        let max = match addr {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-        if bits > max {
-            return None;
-        }
-        return Some(TrustedProxyRange { addr, prefix_bits: bits });
-    }
-    let addr: IpAddr = entry.parse().ok()?;
-    let prefix_bits = match addr {
-        IpAddr::V4(_) => 32,
-        IpAddr::V6(_) => 128,
-    };
-    Some(TrustedProxyRange { addr, prefix_bits })
-}
-
-fn parse_candidate(raw: Option<&str>) -> Option<IpAddr> {
-    let raw = raw?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    // Collapse an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to plain IPv4 so
-    // range matching agrees between textual forms (TS `normalizeMapped`).
-    raw.parse::<IpAddr>().ok().map(|ip| match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
-        v4 => v4,
-    })
-}
-
-fn is_trusted(ip: IpAddr, ranges: &[TrustedProxyRange]) -> bool {
-    ranges.iter().any(|range| range_contains(*range, ip))
-}
-
-fn range_contains(range: TrustedProxyRange, ip: IpAddr) -> bool {
-    match (range.addr, ip) {
-        (IpAddr::V4(net), IpAddr::V4(ip)) => {
-            let bits = u32::from(net);
-            let other = u32::from(ip);
-            let shift = 32 - i32::from(range.prefix_bits);
-            mask(bits, shift) == mask(other, shift)
-        }
-        (IpAddr::V6(net), IpAddr::V6(ip)) => {
-            let bits = u128::from(net);
-            let other = u128::from(ip);
-            let shift = 128 - i32::from(range.prefix_bits);
-            mask(bits, shift) == mask(other, shift)
-        }
-        _ => false,
-    }
-}
-
-fn mask<
-    T: std::ops::Shl<i32, Output = T>
-        + std::ops::Shr<i32, Output = T>
-        + std::ops::BitAnd<Output = T>
-        + From<u8>,
->(
-    value: T,
-    shift: i32,
-) -> T {
-    if shift <= 0 {
-        return value;
-    }
-    (value >> shift) << shift
 }
 
 #[cfg(test)]
@@ -264,7 +138,21 @@ mod tests {
     #[test]
     fn ipv6_prefixes_match_within_the_network() {
         let ranges = proxies(&["2001:db8::/32"]);
-        assert!(is_trusted("2001:db8:1::1".parse().unwrap(), &ranges));
-        assert!(!is_trusted("2001:db9::1".parse().unwrap(), &ranges));
+        assert_eq!(
+            resolve_client_ip(&ClientIpSources {
+                peer_address: Some("2001:db8:1::1"),
+                forwarded_for: Some("2001:db9::2"),
+                trusted_proxies: &ranges,
+            }),
+            "2001:db9::2"
+        );
+        assert_eq!(
+            resolve_client_ip(&ClientIpSources {
+                peer_address: Some("2001:db9::1"),
+                forwarded_for: Some("2001:db9::2"),
+                trusted_proxies: &ranges,
+            }),
+            "2001:db9::1"
+        );
     }
 }

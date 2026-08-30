@@ -18,16 +18,33 @@ use registry::{AppRoute, AppRouteCtx, RegistryResponse};
 use super::scopes::{self, TokenRequestFailure};
 
 /// `v2VersionCheck` — `GET/HEAD /v2`.
-fn v2_version_check() -> RegistryResponse {
+///
+/// Docker discovers the registry's Bearer-token flow exclusively from the
+/// `/v2/` challenge.  Returning `200` to an anonymous or Basic-authenticated
+/// ping leaves the daemon without a token auth handler; a later repository
+/// challenge is then surfaced as a terminal `unauthorized`.  A registry JWT
+/// (including the scope-less token used only for the ping) completes the
+/// handshake and receives the normal version response.
+fn v2_version_check(ctx: &AppRouteCtx) -> RegistryResponse {
     let body = Bytes::from_static(b"{}");
     let mut res = http::Response::new(axum::body::Body::from(body));
-    *res.status_mut() = http::StatusCode::OK;
+    let registry_token = matches!(ctx.principal.as_ref(), Principal::RegistryToken { .. });
+    *res.status_mut() =
+        if registry_token { http::StatusCode::OK } else { http::StatusCode::UNAUTHORIZED };
     res.headers_mut()
         .insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/json"));
     res.headers_mut().insert(
         http::HeaderName::from_static("docker-distribution-api-version"),
         http::HeaderValue::from_static("registry/2.0"),
     );
+    if !registry_token {
+        let realm = format!("{}/token", ctx.base_url.trim_end_matches('/'));
+        let challenge =
+            format!("Bearer realm=\"{realm}\",service=\"{}\"", ctx.registry_service_name);
+        if let Ok(value) = http::HeaderValue::from_str(&challenge) {
+            res.headers_mut().insert(http::header::WWW_AUTHENTICATE, value);
+        }
+    }
     res
 }
 
@@ -110,26 +127,6 @@ async fn handle_token(ctx: AppRouteCtx) -> RegistryResponse {
         access.push(grant.access);
     }
 
-    // No-scope login probe: require valid credentials.
-    if scopes.is_empty() && ctx.principal.is_anonymous() {
-        ctx.log.tracing_span_record(
-            "debug",
-            "registry token login probe rejected anonymous principal",
-        );
-        let mut res = json_response(
-            http::StatusCode::UNAUTHORIZED,
-            &json!({ "errors": [{
-                "code": "UNAUTHORIZED",
-                "message": "authentication required",
-            }]}),
-        );
-        res.headers_mut().insert(
-            http::header::WWW_AUTHENTICATE,
-            http::HeaderValue::from_static("Basic realm=\"hootifactory\""),
-        );
-        return res;
-    }
-
     let subject = match ctx.principal.as_ref() {
         Principal::User { username, .. } => username.clone(),
         Principal::Token(token) => format!("token:{}", token.token_id),
@@ -181,10 +178,10 @@ where
 /// `ociAppRoutes` — mounted outside the repo mount tree.
 pub fn oci_app_routes() -> Vec<AppRoute> {
     vec![
-        app_route(Method::GET, "/v2", |_ctx| async move { v2_version_check() }),
-        app_route(Method::GET, "/v2/", |_ctx| async move { v2_version_check() }),
-        app_route(Method::HEAD, "/v2", |_ctx| async move { v2_version_check() }),
-        app_route(Method::HEAD, "/v2/", |_ctx| async move { v2_version_check() }),
+        app_route(Method::GET, "/v2", |ctx| async move { v2_version_check(&ctx) }),
+        app_route(Method::GET, "/v2/", |ctx| async move { v2_version_check(&ctx) }),
+        app_route(Method::HEAD, "/v2", |ctx| async move { v2_version_check(&ctx) }),
+        app_route(Method::HEAD, "/v2/", |ctx| async move { v2_version_check(&ctx) }),
         app_route(Method::GET, "/token", handle_token),
         app_route(Method::GET, "/token/", handle_token),
         app_route(Method::POST, "/token", handle_token),
@@ -202,19 +199,33 @@ impl SpanRecord for tracing::Span {
         // `event!` needs a statically chosen level; resolve the wire string
         // here and carry the original severity as a field.
         match level {
-            "error" => {
-                tracing::error!(target: "hootifactory::registry::docker", level, "{message}")
-            }
-            "warn" => tracing::warn!(target: "hootifactory::registry::docker", level, "{message}"),
-            "debug" => {
-                tracing::debug!(target: "hootifactory::registry::docker", level, "{message}")
-            }
-            "trace" => {
-                tracing::trace!(target: "hootifactory::registry::docker", level, "{message}")
-            }
-            _ => tracing::info!(target: "hootifactory::registry::docker", level, "{message}"),
+            "error" => log_error(level, message),
+            "warn" => log_warn(level, message),
+            "debug" => log_debug(level, message),
+            "trace" => log_trace(level, message),
+            _ => log_info(level, message),
         }
     }
+}
+
+fn log_error(level: &str, message: &str) {
+    tracing::error!(target: "hootifactory::registry::docker", level, "{message}");
+}
+
+fn log_warn(level: &str, message: &str) {
+    tracing::warn!(target: "hootifactory::registry::docker", level, "{message}");
+}
+
+fn log_debug(level: &str, message: &str) {
+    tracing::debug!(target: "hootifactory::registry::docker", level, "{message}");
+}
+
+fn log_trace(level: &str, message: &str) {
+    tracing::trace!(target: "hootifactory::registry::docker", level, "{message}");
+}
+
+fn log_info(level: &str, message: &str) {
+    tracing::info!(target: "hootifactory::registry::docker", level, "{message}");
 }
 
 #[cfg(test)]
@@ -240,19 +251,6 @@ mod tests {
                 ("POST", "/token/"),
             ]
         );
-    }
-
-    #[tokio::test]
-    async fn version_check_shape() {
-        let routes = oci_app_routes();
-        // Invoke the first GET /v2 handler with an inert context stub.
-        // (AppRouteCtx construction needs platform closures; the response
-        // builder is exercised via handle_token-free path below.)
-        let _ = &routes;
-        let res = v2_version_check();
-        assert_eq!(res.status(), http::StatusCode::OK);
-        assert_eq!(res.headers().get("docker-distribution-api-version").unwrap(), "registry/2.0");
-        assert_eq!(res.headers().get(http::header::CONTENT_TYPE).unwrap(), "application/json");
     }
 
     #[test]

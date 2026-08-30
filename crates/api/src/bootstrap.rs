@@ -11,7 +11,6 @@ use axum::routing::get as r_get;
 use config::Env;
 
 /// Run the API service to completion. Errors are startup failures.
-#[allow(clippy::too_many_lines)]
 pub async fn run() -> Result<(), String> {
     // 1. Validated environment, constructed exactly once and threaded through
     //    state (no global mutable).
@@ -19,37 +18,45 @@ pub async fn run() -> Result<(), String> {
 
     // 2. Observability init (JSON logs + optional OTLP), role `api`.
     let _runtime = observability::init(observability::ServiceRole::from("api"), None, &env);
+    auth::initialize_registry_signing_keys(&env)
+        .map_err(|error| format!("registry JWT signing key initialization failed: {error}"))?;
     tracing::info!(
         url = %format!("http://{}:{}", env.api.host, env.api.port),
         publicUrl = %env.registry.public_url,
         "hootifactory api starting"
     );
 
-    // 3. Database pool + baseline migrations.
+    let state = initialize_state(env).await?;
+    reconcile_system_admins(&state).await?;
+    let sweep_task = spawn_throttle_sweep(state.clone());
+    serve(state.clone(), build_router(&state), sweep_task).await
+}
+
+async fn initialize_state(env: Env) -> Result<Arc<crate::AppState>, String> {
+    // Database pool + baseline migrations.
     let db = db::Db::connect(&env.db).await.map_err(|e| e.to_string())?;
     db.run_migrations().await.map_err(|e| e.to_string())?;
 
-    // 4. Object storage factory.
+    // Object storage factory.
     let storage: Arc<dyn storage::BlobStore> =
         Arc::new(storage::BlobStoreFactory::from_env(&env).map_err(|e| e.to_string())?);
 
-    // 5. Registry plugins: built-in manifest filtered by the allowlist.
+    // Registry plugins: built-in manifest filtered by the allowlist.
     let mut plugins = registry::RegistryPluginRegistry::new();
     let enabled: Option<Vec<String>> = env.plugins.registries.clone();
     registry_runtime::load_configured(
         &mut plugins,
-        registries::manifest::BUILTIN_MANIFEST,
+        registry_runtime::BUILTIN_MANIFEST,
         enabled.as_deref(),
     )
     .map_err(|e| format!("registry adapter registration failed: {e}"))?;
 
-    // 6. Durable queue handle (self-migrating).
+    // Durable queue handle (self-migrating).
     let queue = queue::Queue::new(db.clone()).await.map_err(|e| e.to_string())?;
+    Ok(Arc::new(crate::AppState::new(env, db, storage, queue, plugins)))
+}
 
-    // 7. Shared application state.
-    let state = Arc::new(crate::AppState::new(env, db.clone(), storage, queue, plugins));
-
-    // 8. System admin bootstrap reconciliation.
+async fn reconcile_system_admins(state: &crate::AppState) -> Result<(), String> {
     match auth::bootstrap_system_admins(&state.db, &state.env.auth.system_admin_user_ids).await {
         Ok(outcome) => {
             if !outcome.granted.is_empty() || !outcome.revoked.is_empty() {
@@ -65,19 +72,20 @@ pub async fn run() -> Result<(), String> {
                     "system admin bootstrap references unknown user ids"
                 );
             }
+            Ok(())
         }
-        Err(err) => return Err(format!("system admin bootstrap failed: {err}")),
+        Err(err) => Err(format!("system admin bootstrap failed: {err}")),
     }
+}
 
-    // 9. Throttle-bucket sweep interval (aborted on shutdown).
-    let sweep_state = state.clone();
+fn spawn_throttle_sweep(state: Arc<crate::AppState>) -> tokio::task::JoinHandle<()> {
     let sweep_seconds = state.env.auth.throttle_sweep_interval_seconds;
-    let sweep_task = tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(sweep_seconds));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            match auth::sweep_expired_auth_throttle_buckets(&sweep_state.db, None).await {
+            match auth::sweep_expired_auth_throttle_buckets(&state.db, None).await {
                 Ok(0) => {}
                 Ok(deleted) => tracing::debug!(deleted, "expired auth throttle buckets swept"),
                 Err(err) => {
@@ -85,17 +93,13 @@ pub async fn run() -> Result<(), String> {
                 }
             }
         }
-    });
-
-    // 10-11. Router assembly + serve with graceful shutdown.
-    serve(state.clone(), build_router(&state), sweep_task).await
+    })
 }
 
 /// Router construction (`app` in TS): middleware stack + explicit routes +
 /// registry catch-all fallback. Axum applies layers last-added-first, so the
 /// frozen request order security-headers → telemetry → body-limit →
 /// authenticate → csrf → admission is registered in reverse.
-#[allow(clippy::too_many_lines)]
 pub fn build_router(state: &crate::AppState) -> axum::Router<()> {
     use axum::middleware;
 
@@ -116,16 +120,12 @@ pub fn build_router(state: &crate::AppState) -> axum::Router<()> {
         .route("/oidc/start", r_get(crate::routes::auth_oidc::start))
         .route("/oidc/callback", r_get(crate::routes::auth_oidc::callback));
 
-    axum::Router::new()
-        .route("/", r_get(crate::routes::health::index))
+    let api_router = axum::Router::new()
         .route("/healthz", r_get(crate::routes::health::healthz))
         .route("/readyz", r_get(crate::routes::health::readyz))
         .nest("/api/auth", api_auth)
-        .merge(crate::routes::api_v1::api_v1_router())
+        .nest("/api/v1", crate::routes::api_v1::api_v1_router())
         .fallback(crate::registry_dispatch::handle_registry_request)
-        .layer(axum::extract::DefaultBodyLimit::max(
-            usize::try_from(state.env.registry.max_upload_bytes).unwrap_or(usize::MAX),
-        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::admission::enforce_registry_write_admission,
@@ -144,7 +144,22 @@ pub fn build_router(state: &crate::AppState) -> axum::Router<()> {
         ))
         .layer(observability::InstrumentLayer)
         .layer(middleware::from_fn_with_state(state.clone(), security_headers_layer))
-        .with_state(state.clone())
+        .with_state(state.clone());
+
+    // SSR management UI (crates/web): explicit page routes (`/`, `/login`,
+    // `/register`, `/forgot-password`, `/reset-password`, `/ui/*`,
+    // `/repositories*`, `/tokens*`, `/access*`) take precedence over the
+    // registry catch-all fallback above. `/api`, `/v2`, `/token` and the
+    // mount segments are untouched. The former GET / placeholder index
+    // (health.rs `index`) is replaced by the dashboard, restoring TS parity.
+    let web_state = web::state::WebState::new(
+        (*state.env).clone(),
+        state.db.clone(),
+        state.storage.clone(),
+        state.plugins.clone(),
+        Some(state.queue.clone()),
+    );
+    api_router.merge(web::router(web_state))
 }
 
 async fn security_headers_layer(
@@ -200,10 +215,11 @@ async fn serve(
         }
     };
 
-    let result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| e.to_string());
+    let result =
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .with_graceful_shutdown(shutdown)
+            .await
+            .map_err(|e| e.to_string());
 
     sweep_task.abort();
     observability::shutdown_observability().await;

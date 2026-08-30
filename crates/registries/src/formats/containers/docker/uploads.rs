@@ -7,6 +7,7 @@
 //! mount, status, PATCH chunk, PUT finalize, DELETE cancel.
 
 use bytes::Bytes;
+use futures::StreamExt;
 use hooti_core::errors::{Errors, RegistryError};
 use registry::{ByteStream, RequestCtx};
 
@@ -54,8 +55,8 @@ fn map_digest_error(err: RegistryError, expected: &str) -> RegistryError {
 /// Collect the request body as one buffer (manifests and monolithic POSTs).
 pub async fn body_bytes(req: &mut axum::extract::Request) -> Result<Bytes, RegistryError> {
     let body = std::mem::replace(req.body_mut(), axum::body::Body::empty());
-    // Size ceilings are enforced by the platform seams (staging-budget assert
-    // / max-upload checks); this only folds the frame loop.
+    // API middleware wraps every raw body in a hard streaming limit before
+    // registry dispatch; this only folds the already-bounded frame loop.
     let data = axum::body::to_bytes(body, usize::MAX).await.map_err(|err| {
         Errors::blob_upload_invalid(Some(serde_json::json!({ "reason": err.to_string() })))
     })?;
@@ -80,12 +81,18 @@ fn parse_upload_uuid(uuid: &str) -> Result<String, RegistryError> {
 
 fn query_pairs(req: &axum::http::Request<axum::body::Body>) -> Vec<(String, String)> {
     let Some(query) = req.uri().query() else { return Vec::new() };
+    let decode = |value: &str| {
+        percent_encoding::percent_decode_str(value)
+            .decode_utf8()
+            .map(|decoded| decoded.replace('+', " "))
+            .unwrap_or_else(|_| value.replace('+', " "))
+    };
     query
         .split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| match pair.split_once('=') {
-            Some((key, value)) => (key.to_string(), value.to_string()),
-            None => (pair.to_string(), String::new()),
+            Some((key, value)) => (decode(key), decode(value)),
+            None => (decode(pair), String::new()),
         })
         .collect()
 }
@@ -219,19 +226,25 @@ pub async fn patch_upload(
             "state": open_session.state
         })));
     }
-    let chunk_length = request_body_length(
+    let declared_chunk_length = request_body_length(
         req.headers().get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
         req.headers().get(http::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
-    )
-    .ok_or_else(|| {
-        blob_upload_invalid(
-            "content-length or content-range is required for streamed upload chunks",
-            None,
-        )
-    })?;
+    );
 
     let headers = req.headers().clone();
     let data = body_bytes(req).await?;
+    let actual_chunk_length = i64::try_from(data.len())
+        .map_err(|_| blob_upload_invalid("uploaded chunk is too large", None))?;
+    if declared_chunk_length.is_some_and(|length| length != actual_chunk_length) {
+        return Err(blob_upload_invalid(
+            "uploaded chunk size does not match request headers",
+            Some(serde_json::json!({
+                "expected": declared_chunk_length,
+                "actual": data.len()
+            })),
+        ));
+    }
+    let chunk_length = declared_chunk_length.unwrap_or(actual_chunk_length);
     let content_range = headers.get(http::header::CONTENT_RANGE).and_then(|v| v.to_str().ok());
     validate_content_range(content_range, open_session.offset_bytes, chunk_length)?;
 
@@ -241,15 +254,23 @@ pub async fn patch_upload(
     } else {
         byte_stream_from_bytes(data)
     };
+    let next_offset = open_session
+        .offset_bytes
+        .checked_add(chunk_length)
+        .ok_or_else(|| blob_upload_invalid("upload offset overflow", None))?;
     let offset = ctx
         .data
-        .upload_session_resume(image, &parsed_uuid, chunk_length, max_staged, stream)
+        .upload_session_resume(image, &parsed_uuid, next_offset, max_staged, stream)
         .await?;
     Ok(build_oci_upload_accepted_response(ctx, image, uuid, offset))
 }
 
 /// `putUpload`: finalize the session; the platform assembles staged chunks +
 /// trailing body, verifies `?digest=`, and commits the blob ref.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear resumable upload transaction keeps protocol ordering auditable"
+)]
 pub async fn put_upload(
     ctx: &RequestCtx,
     image: &str,
@@ -270,26 +291,79 @@ pub async fn put_upload(
     }
     let parsed_uuid = parse_upload_uuid(uuid)?;
 
+    let open_session = ctx
+        .data
+        .upload_session_status(image, &parsed_uuid)
+        .await?
+        .ok_or_else(|| blob_upload_unknown(serde_json::json!({ "uuid": parsed_uuid })))?;
+    if open_session.state != registry::UploadSessionState::Open {
+        return Err(blob_upload_unknown(serde_json::json!({
+            "uuid": parsed_uuid,
+            "state": open_session.state
+        })));
+    }
+    if open_session.expires_at <= chrono::Utc::now() {
+        ctx.data.upload_session_abort(image, &parsed_uuid).await?;
+        return Err(blob_upload_unknown(serde_json::json!({
+            "uuid": parsed_uuid,
+            "reason": "expired"
+        })));
+    }
+
     let header_chunk_length = request_body_length(
         req.headers().get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
         req.headers().get(http::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
     );
+    if let Some(header_length) = header_chunk_length {
+        validate_content_range(
+            req.headers().get(http::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            open_session.offset_bytes,
+            header_length,
+        )?;
+    }
     let data = body_bytes(req).await?;
+    if let Some(header_length) = header_chunk_length
+        && i64::try_from(data.len()).ok() != Some(header_length)
+    {
+        return Err(blob_upload_invalid(
+            "uploaded chunk size does not match request headers",
+            Some(serde_json::json!({
+                "expected": header_length,
+                "actual": data.len()
+            })),
+        ));
+    }
 
+    #[derive(serde::Deserialize)]
+    struct ChunkEntry {
+        key: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct ChunkList {
+        #[serde(default)]
+        chunks: Vec<ChunkEntry>,
+    }
+    let chunk_keys: Vec<String> = open_session
+        .multipart
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<ChunkList>(raw).ok())
+        .map(|list| list.chunks.into_iter().map(|chunk| chunk.key).collect())
+        .unwrap_or_default();
+    let mut streams: Vec<ByteStream> = Vec::with_capacity(chunk_keys.len() + 1);
+    for key in &chunk_keys {
+        streams.push(ctx.data.staging_read_key(key).await?);
+    }
+    if !data.is_empty() {
+        streams.push(byte_stream_from_bytes(data));
+    }
+    let assembled: ByteStream = Box::pin(futures::stream::iter(streams).flatten());
     let put = ctx
         .data
-        .upload_blob_stream(
-            if data.is_empty() {
-                Box::pin(futures::stream::empty())
-            } else {
-                byte_stream_from_bytes(data)
-            },
-            Some(digest.as_str()),
-        )
+        .upload_blob_stream(assembled, Some(digest.as_str()))
         .await
         .map_err(|err| map_digest_error(err, &digest))?;
 
-    let stored = ctx
+    let completion = ctx
         .data
         .upload_session_complete_chunked(
             image,
@@ -299,22 +373,22 @@ pub async fn put_upload(
                 media_type: Some("application/octet-stream".to_string()),
                 kind: "oci_layer".to_string(),
                 blob_scope: image.to_string(),
+                expected_offset_bytes: open_session.offset_bytes,
+                expected_multipart: open_session.multipart.clone(),
             },
         )
-        .await?
-        .ok_or_else(|| blob_upload_unknown(serde_json::json!({ "uuid": parsed_uuid })))?;
-
-    if let Some(header_length) = header_chunk_length
-        && header_length != stored.size
-    {
-        return Err(blob_upload_invalid(
-            "uploaded chunk size does not match request headers",
-            Some(serde_json::json!({
-                "expected": header_length,
-                "actual": stored.size
-            })),
-        ));
-    }
+        .await;
+    let stored = match completion {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            ctx.data.discard_uploaded_blob(Some(&put)).await?;
+            return Err(blob_upload_unknown(serde_json::json!({ "uuid": parsed_uuid })));
+        }
+        Err(err) => {
+            let _ = ctx.data.discard_uploaded_blob(Some(&put)).await;
+            return Err(err);
+        }
+    };
 
     // Register the layer as a scannable repository asset.
     ctx.data
@@ -338,6 +412,10 @@ pub async fn put_upload(
 
     if !put.deduped {
         ctx.data.discard_uploaded_blob(Some(&put)).await?;
+    }
+    let _ = ctx.data.staging_delete_key(&open_session.storage_key).await;
+    for key in chunk_keys {
+        let _ = ctx.data.staging_delete_key(&key).await;
     }
     Ok(build_oci_upload_committed_response(ctx, image, &digest, stored.size))
 }
@@ -441,13 +519,13 @@ mod tests {
     #[test]
     fn query_extraction() {
         let req = http::Request::builder()
-            .uri("https://reg.test/v2/app/blobs/uploads?digest=sha256:abc&mount=sha256:def")
+            .uri("https://reg.test/v2/app/blobs/uploads?digest=sha256%3Aabc&mount=sha256%3Adef&from=acme%2Fsource")
             .body(axum::body::Body::empty())
             .unwrap();
         let pairs = query_pairs(&req);
         assert_eq!(query_get(&pairs, "digest").as_deref(), Some("sha256:abc"));
         assert_eq!(query_get(&pairs, "mount").as_deref(), Some("sha256:def"));
-        assert_eq!(query_get(&pairs, "from"), None);
+        assert_eq!(query_get(&pairs, "from").as_deref(), Some("acme/source"));
     }
 
     #[tokio::test]

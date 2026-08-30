@@ -83,8 +83,8 @@ pub use create_token_request::{
 pub use audit::{AuditActor, AuditEntry, audit_actor, write_audit};
 // registry-jwt
 pub use registry_jwt::{
-    IssueTokenOptions, REGISTRY_TOKEN_SERVICE, RegistryAccessClaim, issue_registry_token,
-    registry_jwks, verify_registry_token,
+    IssueTokenOptions, REGISTRY_TOKEN_SERVICE, RegistryAccessClaim,
+    initialize_registry_signing_keys, issue_registry_token, registry_jwks, verify_registry_token,
 };
 // breached-password
 pub use breached_password::{

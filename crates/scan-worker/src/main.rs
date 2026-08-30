@@ -50,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
     let mut plugin_registry = RegistryPluginRegistry::new();
     let loaded = registry_runtime::load_configured(
         &mut plugin_registry,
-        registries::manifest::BUILTIN_MANIFEST,
+        registry_runtime::BUILTIN_MANIFEST,
         env.plugins.registries.as_deref(),
     )
     .map_err(|err| anyhow::anyhow!("registry plugin manifest error: {err}"))?;

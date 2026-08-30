@@ -1,0 +1,191 @@
+{% extends "app_shell.html" %}
+{% block title %}{{ repo.name }} — Hootifactory{% endblock %}
+{% block page %}
+<div class="page-head">
+  <div class="page-title">
+    <h1>{{ repo.name }}</h1>
+    <p>
+      <span class="pill {% if repo.visibility == "public" %}pill-success{% endif %}">{{ repo.visibility }}</span>
+      <span class="muted">{{ repo.kind }}</span> ·
+      <code>{{ mount_path }}</code>
+    </p>
+  </div>
+  <span class="pill pill-primary">{{ repo.module_id }}</span>
+</div>
+
+<div class="grid-2">
+  <div class="stack">
+    <div class="card table-wrap">
+      <div style="padding:16px 18px 0;"><h3 class="card-title" style="margin:0;">Packages <span class="muted small">({{ package_total }})</span></h3></div>
+      <table class="table">
+        <thead><tr><th>Name</th><th>Versions</th><th>Size</th><th>Updated</th><th>Latest</th></tr></thead>
+        <tbody>
+          {% for p in packages %}
+          <tr>
+            <td class="mono">{{ p.name }}</td>
+            <td class="num">{{ p.version_count }}</td>
+            <td class="num muted">{{ p.size_label }}</td>
+            <td class="muted small">{{ p.updated_label }}</td>
+            <td>{% if let Some(v) = p.latest_version %}<span class="pill mono">{{ v }}</span>{% else %}<span class="muted small">—</span>{% endif %}</td>
+          </tr>
+          {% endfor %}
+          {% if packages.is_empty() %}
+          <tr><td colspan="5"><div class="empty"><strong>No packages published yet</strong>Publish from your client using the snippets on the right.</div></td></tr>
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">Recent artifacts <span class="muted small">({{ artifact_total }} total)</span></h3>
+      {% if artifacts.is_empty() %}
+      <p class="muted small">No artifacts recorded yet.</p>
+      {% else %}
+      <ul class="list-plain">
+        {% for a in artifacts %}
+        <li>
+          <span><span class="mono muted">{{ a.digest_short }}</span> {% if !a.name_label.is_empty() %}{{ a.name_label }}{% endif %}{% if !a.version_label.is_empty() %} <span class="pill mono">{{ a.version_label }}</span>{% endif %}</span>
+          <span><span class="pill">{{ a.state }}</span> <span class="muted small">{{ a.created_label }}</span></span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+
+    {% if can_manage %}
+    <div class="card">
+      <h3 class="card-title">Settings</h3>
+      <form method="post" action="/repositories/{{ repo.id }}/settings">
+        <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+        <label class="field"><span>Name</span>
+          <input class="input" name="name" value="{{ settings_name }}" required>
+        </label>
+        <label class="field"><span>Description</span>
+          <textarea class="input" name="description" rows="2">{{ settings_description }}</textarea>
+        </label>
+        <label class="field"><span>Visibility</span>
+          <select class="input" name="visibility">
+            <option value="private" {% if settings_visibility == "private" %}selected{% endif %}>Private</option>
+            <option value="public" {% if settings_visibility == "public" %}selected{% endif %}>Public</option>
+          </select>
+        </label>
+        {% if let Some(e) = settings_error %}<p class="banner banner-error">{{ e }}</p>{% endif %}
+        <button type="submit" class="btn btn-primary btn-sm">Save changes</button>
+        <span class="muted small">Mount path {{ mount_path }} is permanent and never changes.</span>
+      </form>
+    </div>
+    {% endif %}
+
+    {% if is_proxyable && can_manage %}
+    <div class="card">
+      <h3 class="card-title">Upstreams</h3>
+      {% if upstreams.is_empty() %}
+      <p class="muted small">No upstream configured yet.</p>
+      {% else %}
+      <ul class="list-plain">
+        {% for u in upstreams %}
+        <li>
+          <span class="mono">{{ u.url }} <span class="pill">priority {{ u.priority }}</span></span>
+          <form method="post" action="/repositories/{{ repo.id }}/upstreams/delete" class="inline-form">
+            <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+            <input type="hidden" name="url" value="{{ u.url }}">
+            <button type="submit" class="btn btn-sm btn-danger">Remove</button>
+          </form>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      <form method="post" action="/repositories/{{ repo.id }}/upstreams" class="form-row mt">
+        <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+        <label class="field" style="flex:1;min-width:240px;"><span>Upstream URL</span>
+          <input class="input mono" name="url" placeholder="https://registry.npmjs.org" required>
+        </label>
+        <label class="field" style="width:110px;"><span>Priority</span>
+          <input class="input" name="priority" value="0">
+        </label>
+        <button type="submit" class="btn btn-sm btn-primary">Add upstream</button>
+      </form>
+    </div>
+    {% endif %}
+
+    {% if is_virtualizable && can_manage %}
+    <div class="card">
+      <h3 class="card-title">Virtual members</h3>
+      {% if members.is_empty() %}
+      <p class="muted small">No member repositories yet. Add hosted repositories of the same format to aggregate them here.</p>
+      {% else %}
+      <ul class="list-plain">
+        {% for m in members %}
+        <li>
+          <span><span class="pill">position {{ m.position }}</span> <a href="/repositories/{{ m.member_repo_id }}">{{ m.member_name }}</a></span>
+          <form method="post" action="/repositories/{{ repo.id }}/members/delete" class="inline-form">
+            <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+            <input type="hidden" name="member_repo_id" value="{{ m.member_repo_id }}">
+            <button type="submit" class="btn btn-sm btn-danger">Remove</button>
+          </form>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      <form method="post" action="/repositories/{{ repo.id }}/members" class="form-row mt">
+        <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+        <label class="field" style="flex:1;min-width:240px;"><span>Member repository</span>
+          <select class="input" name="member_repo_id">
+            {% for c in member_candidates %}
+            <option value="{{ c.id }}">{{ c.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="field" style="width:110px;"><span>Position</span>
+          <input class="input" name="position" value="0">
+        </label>
+        <button type="submit" class="btn btn-sm btn-primary">Add member</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="stack">
+    <div class="card">
+      <h3 class="card-title">How to use</h3>
+      {% for s in snippets %}
+      <div style="margin-bottom:10px;">
+        <div class="muted small" style="font-weight:600;margin-bottom:4px;">{{ s.title }}</div>
+        <code class="mono" style="display:block;padding:8px;background:var(--bg);border-radius:6px;word-break:break-all;">{{ s.code }}</code>
+      </div>
+      {% endfor %}
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">Quotas (organization)</h3>
+      <ul class="list-plain">
+        <li><span class="muted">Storage used</span><span class="num">{{ quota.storage_used }}{% if !quota.storage_max.is_empty() %} of {{ quota.storage_max }}{% endif %}</span></li>
+        <li><span class="muted">Artifacts used</span><span class="num">{{ quota.artifacts_used }}{% if !quota.artifacts_max.is_empty() %} of {{ quota.artifacts_max }}{% endif %}</span></li>
+      </ul>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">Retention</h3>
+      {% if let Some(r) = retention %}
+      <p class="muted small">
+        {% if let Some(n) = r.keep_last_n %}Keep last {{ n }} versions per package.{% endif %}
+        {% if let Some(d) = r.max_age_days %}Prune versions older than {{ d }} days.{% endif %}
+        {% if let Some(t) = r.tag_pattern %}Tag pattern <span class="mono">{{ t }}</span>.{% endif %}
+      </p>
+      {% else %}
+      <p class="muted small">No retention policy configured for this repository yet.</p>
+      {% endif %}
+      {% if can_retention %}
+      <form method="post" action="/repositories/{{ repo.id }}/retention/apply" class="mt">
+        <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+        <label class="field"><span>Apply keep-last-N now</span>
+          <input class="input" name="keep_last_n" value="10">
+        </label>
+        <button type="submit" class="btn btn-sm btn-primary">Apply retention</button>
+        <span class="muted small">Deletes older versions beyond the given N.</span>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}

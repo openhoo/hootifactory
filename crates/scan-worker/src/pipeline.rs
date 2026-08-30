@@ -68,44 +68,64 @@ struct ScanContext {
     module: Arc<dyn RegistryPlugin>,
 }
 
-async fn load_scan_context(
+async fn load_artifact(
     ctx: &PipelineContext,
     artifact_id: uuid::Uuid,
-) -> Result<Option<ScanContext>, crate::WorkerError> {
-    let _guard = tracing::info_span!("scan.load_artifact", "artifact.id" = %artifact_id).entered();
-    let art: Option<ArtifactRow> = sqlx::query_as("SELECT * FROM artifacts WHERE id = $1 LIMIT 1")
+) -> Result<Option<ArtifactRow>, crate::WorkerError> {
+    let artifact = sqlx::query_as("SELECT * FROM artifacts WHERE id = $1 LIMIT 1")
         .bind(artifact_id)
         .fetch_optional(ctx.db.pool())
         .await
         .map_err(|e| crate::WorkerError(format!("artifact load failed: {e}")))?;
-    let Some(art) = art else {
+    if artifact.is_none() {
         observability::span::add_span_event(
             "scan.artifact_missing",
             &[("artifact.id", serde_json::Value::from(artifact_id.to_string()))],
         );
         tracing::warn!(artifact_id = %artifact_id, "scan artifact missing");
-        return Ok(None);
-    };
+    }
+    Ok(artifact)
+}
+
+async fn load_repository(
+    ctx: &PipelineContext,
+    artifact: &ArtifactRow,
+) -> Result<Option<db::RepositoryRow>, crate::WorkerError> {
+    let repository = sqlx::query_as("SELECT * FROM repositories WHERE id = $1 LIMIT 1")
+        .bind(artifact.repository_id)
+        .fetch_optional(ctx.db.pool())
+        .await
+        .map_err(|e| crate::WorkerError(format!("repository load failed: {e}")))?;
+    if repository.is_none() {
+        observability::span::add_span_event(
+            "scan.repository_missing",
+            &[(
+                "registry.repository.id",
+                serde_json::Value::from(artifact.repository_id.to_string()),
+            )],
+        );
+        tracing::warn!(
+            artifact_id = %artifact.id,
+            repository_id = %artifact.repository_id,
+            "scan repository missing"
+        );
+    }
+    Ok(repository)
+}
+
+async fn load_scan_context(
+    ctx: &PipelineContext,
+    artifact_id: uuid::Uuid,
+) -> Result<Option<ScanContext>, crate::WorkerError> {
+    let _guard = tracing::info_span!("scan.load_artifact", "artifact.id" = %artifact_id).entered();
+    let Some(art) = load_artifact(ctx, artifact_id).await? else { return Ok(None) };
     observability::span::set_active_span_attributes([
         ("artifact.digest", serde_json::Value::from(art.digest.clone())),
         ("artifact.name", serde_json::Value::from(art.name.clone().unwrap_or_default())),
         ("artifact.version", serde_json::Value::from(art.version.clone().unwrap_or_default())),
     ]);
 
-    let repo: Option<db::RepositoryRow> =
-        sqlx::query_as("SELECT * FROM repositories WHERE id = $1 LIMIT 1")
-            .bind(art.repository_id)
-            .fetch_optional(ctx.db.pool())
-            .await
-            .map_err(|e| crate::WorkerError(format!("repository load failed: {e}")))?;
-    let Some(repo) = repo else {
-        observability::span::add_span_event(
-            "scan.repository_missing",
-            &[("registry.repository.id", serde_json::Value::from(art.repository_id.to_string()))],
-        );
-        tracing::warn!(artifact_id = %artifact_id, repository_id = %art.repository_id, "scan repository missing");
-        return Ok(None);
-    };
+    let Some(repo) = load_repository(ctx, &art).await? else { return Ok(None) };
     observability::span::set_active_span_attributes([
         ("registry.module.id", serde_json::Value::from(repo.module_id.clone())),
         ("registry.repository.id", serde_json::Value::from(repo.id.to_string())),
@@ -384,6 +404,128 @@ async fn scan_manifest_graph_references(
     Ok(Some(reference_count))
 }
 
+struct PayloadCoverage {
+    scanned_manifest_graph: bool,
+    manifest_reference_count: usize,
+    dependency_count: usize,
+}
+
+async fn finish_empty_payload(
+    ctx: &PipelineContext,
+    art: &ArtifactRow,
+    repo: &db::RepositoryRow,
+    state: &GraphScanState<'_>,
+    coverage: &PayloadCoverage,
+) -> Result<bool, crate::WorkerError> {
+    let (scanned_bytes, findings) = state
+        .shared
+        .lock()
+        .map(|scan| (scan.scanned_byte_payload, scan.findings.len()))
+        .unwrap_or((false, 0));
+    if scanned_bytes || coverage.dependency_count > 0 || findings > 0 {
+        return Ok(false);
+    }
+    if is_deleted_package_version(ctx, repo.id, art.name.as_deref(), art.version.as_deref()).await?
+    {
+        crate::scan_results::mark_skipped_clean(
+            &ctx.db,
+            art.id,
+            &art.digest,
+            "package_version_deleted",
+        )
+        .await?;
+        return Ok(true);
+    }
+    if coverage.scanned_manifest_graph && coverage.manifest_reference_count == 0 {
+        crate::scan_results::mark_skipped_clean(
+            &ctx.db,
+            art.id,
+            &art.digest,
+            DEFAULT_NO_PAYLOAD_REASON,
+        )
+        .await?;
+        return Ok(true);
+    }
+    Err(crate::WorkerError(format!("no scannable bytes available for artifact {}", art.digest)))
+}
+
+async fn run_dependency_scan(
+    state: &GraphScanState<'_>,
+    runtime: &ScannerRuntime,
+    art: &ArtifactRow,
+    collected: &crate::scan_dependencies::CollectedDependencies,
+) -> Result<(), crate::WorkerError> {
+    let _guard = tracing::info_span!(
+        "scan.dependencies",
+        "scan.dependencies.count" = collected.deps.len(),
+        "scan.osv.ecosystem" = %collected.osv_ecosystem
+    )
+    .entered();
+    let target = DependencyScanTarget::new(
+        collected.osv_ecosystem.clone(),
+        collected.deps.iter().map(|(key, value)| (key.clone(), value.clone())),
+        collected.purl_type.clone(),
+    );
+    let run_ctx = RunCtx::new(Arc::clone(&runtime.options));
+    let result = run_dependency_scanners(&runtime.scanners, &target, &run_ctx).await;
+    state
+        .shared
+        .lock()
+        .map(|mut scan| scan.findings.extend(result.findings))
+        .map_err(|_| crate::WorkerError("scan state poisoned".to_owned()))?;
+    if result.errors.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!(
+        scanners = ?result.errors.iter().map(|error| error.scanner.clone()).collect::<Vec<_>>(),
+        osv_ecosystem = %collected.osv_ecosystem,
+        "dependency scanner failed; recording coverage finding"
+    );
+    state
+        .shared
+        .lock()
+        .map_err(|_| crate::WorkerError("scan state poisoned".to_owned()))?
+        .findings
+        .push(dependency_scanner_coverage_finding(
+            art.name.as_deref(),
+            art.version.as_deref(),
+            &collected.osv_ecosystem,
+            collected.purl_type.as_deref(),
+            result.errors.into_iter().map(|error| error.scanner).collect(),
+        ));
+    Ok(())
+}
+
+async fn persist_scan_outcome(
+    ctx: &PipelineContext,
+    runtime: &ScannerRuntime,
+    art: &ArtifactRow,
+    repo: &db::RepositoryRow,
+    state: &GraphScanState<'_>,
+) -> Result<(), crate::WorkerError> {
+    let findings = crate::scan_policy::dedupe_findings(
+        state.shared.lock().map(|mut scan| std::mem::take(&mut scan.findings)).unwrap_or_default(),
+    );
+    let available: Vec<&str> = runtime
+        .scanners
+        .iter()
+        .filter(|scanner| scanner.available)
+        .map(|s| s.plugin.id())
+        .collect();
+    crate::scan_results::persist_scan_result(&ctx.db, art.id, &art.digest, &findings, &available)
+        .await?;
+    crate::scan_results::apply_policy_decision(
+        &ctx.db,
+        art.id,
+        &art.digest,
+        &repo.name,
+        repo.org_id,
+        &findings,
+    )
+    .await
+    .map(|_| ())
+}
+
 async fn process_scan_inner(
     ctx: &PipelineContext,
     artifact_id: uuid::Uuid,
@@ -425,103 +567,19 @@ async fn process_scan_inner(
         manifest_reference_count = refs.unwrap_or(0);
     }
 
-    let (scanned_byte_payload, findings_len) = state
-        .shared
-        .lock()
-        .map(|s| (s.scanned_byte_payload, s.findings.len()))
-        .unwrap_or((false, 0));
-    if !scanned_byte_payload && collected.deps.is_empty() && findings_len == 0 {
-        if is_deleted_package_version(ctx, repo.id, art.name.as_deref(), art.version.as_deref())
-            .await?
-        {
-            crate::scan_results::mark_skipped_clean(
-                &ctx.db,
-                art.id,
-                &art.digest,
-                "package_version_deleted",
-            )
-            .await?;
-            return Ok(());
-        }
-        if scanned_manifest_graph && manifest_reference_count == 0 {
-            crate::scan_results::mark_skipped_clean(
-                &ctx.db,
-                art.id,
-                &art.digest,
-                DEFAULT_NO_PAYLOAD_REASON,
-            )
-            .await?;
-            return Ok(());
-        }
-        return Err(crate::WorkerError(format!(
-            "no scannable bytes available for artifact {}",
-            art.digest
-        )));
+    let coverage = PayloadCoverage {
+        scanned_manifest_graph,
+        manifest_reference_count,
+        dependency_count: collected.deps.len(),
+    };
+    if finish_empty_payload(ctx, &art, &repo, &state, &coverage).await? {
+        return Ok(());
     }
 
     // Fan the dependency-input scanners (built-in advisory DB + optional OSV)
     // out over the resolved dependency set. Any scanner outage becomes a
     // synthetic finding so enforce-mode policy cannot mistake partial coverage
     // for clean.
-    {
-        let _guard =
-            tracing::info_span!("scan.dependencies", "scan.dependencies.count" = collected.deps.len(), "scan.osv.ecosystem" = %collected.osv_ecosystem)
-                .entered();
-        let target = DependencyScanTarget::new(
-            collected.osv_ecosystem.clone(),
-            collected.deps.iter().map(|(k, v)| (k.clone(), v.clone())),
-            collected.purl_type.clone(),
-        );
-        let run_ctx = RunCtx::new(Arc::clone(&scanner_runtime.options));
-        let dependency_result =
-            run_dependency_scanners(&scanner_runtime.scanners, &target, &run_ctx).await;
-        state
-            .shared
-            .lock()
-            .map(|mut s| s.findings.extend(dependency_result.findings))
-            .map_err(|_| crate::WorkerError("scan state poisoned".to_owned()))?;
-        if !dependency_result.errors.is_empty() {
-            tracing::warn!(
-                scanners = ?dependency_result.errors.iter().map(|e| e.scanner.clone()).collect::<Vec<_>>(),
-                osv_ecosystem = %collected.osv_ecosystem,
-                "dependency scanner failed; recording coverage finding"
-            );
-            state
-                .shared
-                .lock()
-                .map_err(|_| crate::WorkerError("scan state poisoned".to_owned()))?
-                .findings
-                .push(dependency_scanner_coverage_finding(
-                    art.name.as_deref(),
-                    art.version.as_deref(),
-                    &collected.osv_ecosystem,
-                    collected.purl_type.as_deref(),
-                    dependency_result.errors.into_iter().map(|e| e.scanner).collect(),
-                ));
-        }
-    }
-
-    let results = crate::scan_policy::dedupe_findings(
-        state.shared.lock().map(|mut s| std::mem::take(&mut s.findings)).unwrap_or_default(),
-    );
-    let available_ids: Vec<&str> =
-        scanner_runtime.scanners.iter().filter(|s| s.available).map(|s| s.plugin.id()).collect();
-    crate::scan_results::persist_scan_result(
-        &ctx.db,
-        art.id,
-        &art.digest,
-        &results,
-        &available_ids,
-    )
-    .await?;
-    crate::scan_results::apply_policy_decision(
-        &ctx.db,
-        art.id,
-        &art.digest,
-        &repo.name,
-        repo.org_id,
-        &results,
-    )
-    .await?;
-    Ok(())
+    run_dependency_scan(&state, scanner_runtime, &art, &collected).await?;
+    persist_scan_outcome(ctx, scanner_runtime, &art, &repo, &state).await
 }

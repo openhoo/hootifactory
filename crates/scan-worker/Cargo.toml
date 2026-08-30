@@ -3,7 +3,7 @@ name = "scan-worker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+publish.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
@@ -16,7 +16,6 @@ futures = { workspace = true }
 registry = { workspace = true }
 registry-platform = { workspace = true }
 registry-runtime = { workspace = true }
-registries = { workspace = true }
 scan-core = { workspace = true }
 scanner = { workspace = true }
 scanners = { workspace = true }

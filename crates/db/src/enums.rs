@@ -145,6 +145,10 @@ mod tests {
     /// Port of packages/db/src/schema/enums.test.ts: serialization values stay
     /// stable and ordered exactly like the TS vocabulary constants.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single table-driven test keeps complete enum vocabulary comparison together"
+    )]
     fn keeps_enum_values_stable() {
         let cases: Vec<(Vec<&str>, Vec<&'static str>)> = vec![
             (

@@ -25,6 +25,8 @@ use crate::error::{QueueError, Result};
 use crate::model::Job;
 use db::Db;
 
+type BoxJobError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Poll interval between empty claim rounds (mail-worker parity: 0.5s).
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -44,6 +46,77 @@ impl std::fmt::Debug for Queue {
 }
 
 impl Queue {
+    async fn acknowledge_success(&self, job_id: Uuid) {
+        match self.complete(job_id, None).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // Reclaim already made the row retryable or handed it to
+                // another worker. Never report this stale completion as a
+                // success: the handler must remain idempotent for redelivery.
+                tracing::warn!(job = %job_id, "queue completion raced reclaim; job will be retried");
+            }
+            Err(err) => {
+                tracing::warn!(job = %job_id, error = %err, "queue ack failed");
+                self.acknowledge_failure(job_id, &err.to_string()).await;
+            }
+        }
+    }
+
+    async fn acknowledge_failure(&self, job_id: Uuid, error: &str) {
+        match self.fail(job_id, error).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(job = %job_id, "queue failure ack raced reclaim");
+            }
+            Err(fail_err) => {
+                tracing::error!(job = %job_id, error = %fail_err, "queue fail ack failed");
+            }
+        }
+    }
+
+    async fn process_job<F, Fut, E>(&self, handler: &F, job: Job)
+    where
+        F: Fn(Job) -> Fut,
+        Fut: Future<Output = std::result::Result<(), E>>,
+        E: Into<BoxJobError>,
+    {
+        // Box immediately: E carries no Send bound, and a match-scrutinee
+        // temporary could otherwise survive across acknowledgement awaits.
+        let outcome: std::result::Result<(), BoxJobError> =
+            handler(job.clone()).await.map_err(Into::into);
+        match outcome {
+            Ok(()) => self.acknowledge_success(job.id).await,
+            Err(err) => {
+                tracing::warn!(job = %job.id, error = %err, "queue job handler failed");
+                self.acknowledge_failure(job.id, &err.to_string()).await;
+            }
+        }
+    }
+
+    async fn process_wave<F, Fut, E>(&self, handler: &Arc<F>, wave: Vec<Job>)
+    where
+        F: Fn(Job) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<(), E>> + Send + 'static,
+        E: Into<BoxJobError>,
+    {
+        let handles = wave
+            .into_iter()
+            .map(|job| {
+                let handler = Arc::clone(handler);
+                let queue = self.clone();
+                tokio::spawn(async move { queue.process_job(handler.as_ref(), job).await })
+            })
+            .collect::<Vec<_>>();
+
+        // A panicking handler leaves its job active; reclaim retries it after
+        // the lock timeout. Never propagate the panic into the claim loop.
+        for result in join_all(handles).await {
+            if let Err(join_err) = result {
+                tracing::error!(error = %join_err, "queue worker task panicked");
+            }
+        }
+    }
+
     /// Create a queue handle and lazily apply the embedded schema.
     pub async fn new(db: Db) -> Result<Self> {
         let pool = db.pool().clone();
@@ -150,6 +223,7 @@ impl Queue {
         Fut: Future<Output = std::result::Result<(), E>> + Send + 'static,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
+        let concurrency = concurrency.max(1);
         let mut stop_rx = self.stop.subscribe();
         let handler = Arc::new(h);
         tracing::info!(
@@ -181,48 +255,7 @@ impl Queue {
                 continue;
             }
 
-            let mut handles = Vec::with_capacity(wave.len());
-            for job in wave {
-                let handler = Arc::clone(&handler);
-                let this = self.clone();
-                handles.push(tokio::spawn(async move {
-                    // Handler errors are boxed immediately: E carries no Send
-                    // bound, and a match-scrutinee temporary would otherwise
-                    // keep the unboxed E alive across the awaits below, making
-                    // this spawned future non-Send.
-                    let outcome: std::result::Result<
-                        (),
-                        Box<dyn std::error::Error + Send + Sync>,
-                    > = handler(job.clone()).await.map_err(Into::into);
-                    match outcome {
-                        Ok(()) => {
-                            if let Err(err) = this.complete(job.id, None).await {
-                                // Ack failures count as job failures (TS parity):
-                                // the job is retried and the handler must be idempotent.
-                                tracing::warn!(job = %job.id, error = %err, "queue ack failed");
-                                let _ = this.fail(job.id, &err.to_string()).await;
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                job = %job.id,
-                                error = %err,
-                                "queue job handler failed"
-                            );
-                            if let Err(fail_err) = this.fail(job.id, &err.to_string()).await {
-                                tracing::error!(job = %job.id, error = %fail_err, "queue fail ack failed");
-                            }
-                        }
-                    }
-                }));
-            }
-            // A panicking handler leaves its job active; it is retried after
-            // the lock timeout via reclaim. Never propagate into the loop.
-            for res in join_all(handles).await {
-                if let Err(join_err) = res {
-                    tracing::error!(error = %join_err, "queue worker task panicked");
-                }
-            }
+            self.process_wave(&handler, wave).await;
         }
 
         tracing::info!(queue = %name, "queue worker stopped gracefully");

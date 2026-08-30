@@ -3,7 +3,7 @@ name = "auth"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true
@@ -28,15 +28,16 @@ tracing = { workspace = true }
 argon2 = { workspace = true }
 rand = { workspace = true }                                  # general randomness (secrets)
 rand_08 = { package = "rand", version = "0.8" }              # rand_core 0.6 rng for argon2 salt / RSA keygen
-rsa = "0.9"
+aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 hex = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
 subtle = { workspace = true }
-jsonwebtoken = { workspace = true, features = ["use_pem", "rust_crypto"] }
+jsonwebtoken = { workspace = true, features = ["use_pem", "aws_lc_rs"] }
 openidconnect = { workspace = true }
+pem = { workspace = true }
 url = "2"
 
 # http client (HIBP default fetcher)

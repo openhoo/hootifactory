@@ -3,8 +3,11 @@ name = "db"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+publish.workspace = true
 
+[[bin]]
+name = "hooti-migrate"
+path = "src/bin/migrate.rs"
 
 [dependencies]
 sqlx.workspace = true
@@ -13,9 +16,8 @@ serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+anyhow.workspace = true
 config.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true
 [lints]
 workspace = true

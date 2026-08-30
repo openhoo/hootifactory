@@ -341,24 +341,26 @@ async fn read_stream_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: u64,
 ) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let initial_capacity = usize::try_from(max_bytes.min(16 * 1024)).unwrap_or(16 * 1024);
+    let mut output = Vec::with_capacity(initial_capacity);
     let mut total: u64 = 0;
     let mut truncated = false;
-    let mut buf = [0u8; 16 * 1024];
+    // Keep the read buffer off the async state machine's stack. Two drains run
+    // concurrently for every scanner child (stdout + stderr).
+    let mut buf = vec![0u8; 16 * 1024].into_boxed_slice();
     loop {
         let read = reader.read(&mut buf).await?;
         if read == 0 {
             break;
         }
-        total += read as u64;
+        total = total.saturating_add(read as u64);
         if total > max_bytes {
             truncated = true;
             break;
         }
-        chunks.push(buf[..read].to_vec());
+        output.extend_from_slice(&buf[..read]);
     }
-    let joined = chunks.concat();
-    Ok((joined, truncated))
+    Ok((output, truncated))
 }
 
 /// Inputs for [`run_scanner_cli`] (TS `runScannerCli(input)`).

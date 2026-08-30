@@ -410,6 +410,114 @@ fn supported_keep_last_n(action: &str, rules: &serde_json::Value) -> Option<i64>
     keep_last_n.filter(|n| *n >= 1)
 }
 
+async fn referenced_digests_hook(
+    ctx: &PipelineContext,
+    repository_id: uuid::Uuid,
+) -> Option<ReferencedDigestsHook> {
+    let module_id: Option<(String,)> =
+        sqlx::query_as("SELECT module_id FROM repositories WHERE id = $1")
+            .bind(repository_id)
+            .fetch_optional(ctx.db.pool())
+            .await
+            .ok()?;
+    ctx.plugins.lookup(&module_id?.0)?.scan_provider()?.referenced_digests
+}
+
+enum RetentionPolicyOutcome {
+    Applied(i64),
+    Skipped,
+    Failed,
+}
+
+fn retention_execution_outcome<E: std::fmt::Display>(
+    policy_id: uuid::Uuid,
+    repository_id: uuid::Uuid,
+    keep_last_n: i64,
+    result: Result<i64, E>,
+) -> RetentionPolicyOutcome {
+    match result {
+        Ok(pruned) => {
+            if pruned > 0 {
+                tracing::info!(
+                    policy_id = %policy_id,
+                    repository_id = %repository_id,
+                    keep_last_n,
+                    pruned,
+                    "scheduled retention pruned versions"
+                );
+            }
+            RetentionPolicyOutcome::Applied(pruned)
+        }
+        Err(err) => {
+            tracing::error!(
+                policy_id = %policy_id,
+                repository_id = %repository_id,
+                error = %err,
+                "scheduled retention failed for repository"
+            );
+            RetentionPolicyOutcome::Failed
+        }
+    }
+}
+
+async fn apply_retention_policy(
+    ctx: &PipelineContext,
+    policy_id: uuid::Uuid,
+    repository_id: uuid::Uuid,
+    action: &str,
+    rules: &serde_json::Value,
+) -> RetentionPolicyOutcome {
+    let Some(keep_last_n) = supported_keep_last_n(action, rules) else {
+        tracing::warn!(
+            policy_id = %policy_id,
+            repository_id = %repository_id,
+            action,
+            rules = %rules,
+            "retention policy skipped: no rule the engine supports"
+        );
+        return RetentionPolicyOutcome::Skipped;
+    };
+    let extract = referenced_digests_hook(ctx, repository_id).await;
+    let digests = |metadata: &serde_json::Value| -> Vec<String> {
+        extract.as_ref().map_or_else(Vec::new, |hook| hook(metadata))
+    };
+    let result = registry_platform::apply_retention(
+        &ctx.db,
+        ctx.blob_store.as_ref(),
+        repository_id,
+        keep_last_n,
+        &digests,
+        ctx.env.workers.blob_gc_grace_seconds as i64,
+    )
+    .await;
+    retention_execution_outcome(policy_id, repository_id, keep_last_n, result)
+}
+
+fn record_retention_outcome(result: &mut RetentionSweepResult, outcome: RetentionPolicyOutcome) {
+    match outcome {
+        RetentionPolicyOutcome::Applied(pruned) => {
+            result.applied += 1;
+            result.pruned += pruned;
+        }
+        RetentionPolicyOutcome::Skipped => result.skipped += 1,
+        RetentionPolicyOutcome::Failed => result.failed += 1,
+    }
+}
+
+fn log_retention_summary(result: RetentionSweepResult) {
+    if result.policies == 0 {
+        return;
+    }
+    tracing::info!(
+        policies = result.policies,
+        applied = result.applied,
+        skipped = result.skipped,
+        failed = result.failed,
+        pruned = result.pruned,
+        "scheduled retention sweep completed"
+    );
+}
+
 /// Apply persisted per-repository retention policies through the platform's
 /// retention engine with the module plugin's `referencedDigests` hook
 /// (`applyDueRetentionPolicies`, scheduled retention #323). Org-wide rows have
@@ -436,85 +544,96 @@ pub async fn apply_retention_policies(
         };
     result.policies = rows.len();
     for (policy_id, repository_id, action, rules) in rows {
-        let Some(keep_last_n) = supported_keep_last_n(&action, &rules) else {
-            result.skipped += 1;
-            tracing::warn!(
-                policy_id = %policy_id,
-                repository_id = %repository_id,
-                action = %action,
-                rules = %rules,
-                "retention policy skipped: no rule the engine supports"
-            );
-            continue;
-        };
-        // Resolve the owning repository's module plugin for referencedDigests.
-        let extract: Option<ReferencedDigestsHook> = (async {
-            let module_row: Option<(String,)> =
-                sqlx::query_as("SELECT module_id FROM repositories WHERE id = $1")
-                    .bind(repository_id)
-                    .fetch_optional(ctx.db.pool())
-                    .await
-                    .ok()?;
-            let module_id = module_row?.0;
-            let plugin = ctx.plugins.lookup(&module_id)?;
-            plugin.scan_provider()?.referenced_digests
-        })
-        .await;
-        let applied = async {
-            let digests_fn = |metadata: &serde_json::Value| -> Vec<String> {
-                extract.as_ref().map_or_else(Vec::new, |hook| hook(metadata))
-            };
-            registry_platform::apply_retention(
-                &ctx.db,
-                ctx.blob_store.as_ref(),
-                repository_id,
-                keep_last_n,
-                &digests_fn,
-                ctx.env.workers.blob_gc_grace_seconds as i64,
-            )
-            .await
-        };
-        match applied.await {
-            Ok(pruned) => {
-                result.applied += 1;
-                result.pruned += pruned;
-                if pruned > 0 {
-                    tracing::info!(
-                        policy_id = %policy_id,
-                        repository_id = %repository_id,
-                        keep_last_n,
-                        pruned,
-                        "scheduled retention pruned versions"
-                    );
-                }
-            }
-            Err(err) => {
-                result.failed += 1;
-                tracing::error!(
-                    policy_id = %policy_id,
-                    repository_id = %repository_id,
-                    error = %err,
-                    "scheduled retention failed for repository"
-                );
-            }
-        }
+        let outcome = apply_retention_policy(ctx, policy_id, repository_id, &action, &rules).await;
+        record_retention_outcome(&mut result, outcome);
     }
-    if result.policies > 0 {
-        tracing::info!(
-            policies = result.policies,
-            applied = result.applied,
-            skipped = result.skipped,
-            failed = result.failed,
-            pruned = result.pruned,
-            "scheduled retention sweep completed"
-        );
-    }
+    log_retention_summary(result);
     result
 }
 
 // ---------------------------------------------------------------------------
 // Per-intent processing + cycle
 // ---------------------------------------------------------------------------
+
+async fn scan_with_deadline(
+    ctx: &PipelineContext,
+    intent: &ClaimedScanIntent,
+    scanner_runtime: &scanner::ScannerRuntime,
+    deadline_ms: Option<u64>,
+) -> Result<(), crate::WorkerError> {
+    let scanning = crate::pipeline::process_scan(ctx, intent.artifact_id, scanner_runtime);
+    let Some(ms) = deadline_ms.filter(|ms| *ms > 0) else {
+        return scanning.await;
+    };
+    let message = format!("scan deadline of {ms}ms exceeded for artifact {}", intent.artifact_id);
+    tokio::time::timeout(std::time::Duration::from_millis(ms), scanning)
+        .await
+        .unwrap_or(Err(crate::WorkerError(message)))
+}
+
+async fn record_failed_intent(
+    ctx: &PipelineContext,
+    intent: &ClaimedScanIntent,
+    scan_error: &crate::WorkerError,
+    max_attempts: i32,
+) {
+    tracing::error!(
+        artifact_id = %intent.artifact_id,
+        attempt = intent.attempts,
+        error = %scan_error,
+        "scan job failed"
+    );
+    record_scan_failure(ctx, intent, scan_error).await;
+    finalize_failed_intent(ctx, intent, scan_error, max_attempts).await;
+}
+
+async fn record_scan_failure(
+    ctx: &PipelineContext,
+    intent: &ClaimedScanIntent,
+    scan_error: &crate::WorkerError,
+) {
+    if let Err(record_err) = crate::scan_results::record_scan_failure(
+        &ctx.db,
+        intent.artifact_id,
+        &scan_error.to_string(),
+    )
+    .await
+    {
+        tracing::error!(
+            artifact_id = %intent.artifact_id,
+            original_error = %scan_error,
+            error = %record_err,
+            "scan failure recording failed"
+        );
+    }
+}
+
+async fn finalize_failed_intent(
+    ctx: &PipelineContext,
+    intent: &ClaimedScanIntent,
+    scan_error: &crate::WorkerError,
+    max_attempts: i32,
+) {
+    if let Err(db_err) = mark_failed(&ctx.db, intent, &scan_error.to_string(), max_attempts).await {
+        tracing::error!(
+            outbox_id = %intent.id,
+            artifact_id = %intent.artifact_id,
+            error = %db_err,
+            "failed to finalize scan intent"
+        );
+    }
+}
+
+async fn record_successful_intent(ctx: &PipelineContext, intent: &ClaimedScanIntent) {
+    if let Err(db_err) = mark_succeeded(&ctx.db, intent).await {
+        tracing::error!(
+            outbox_id = %intent.id,
+            artifact_id = %intent.artifact_id,
+            error = %db_err,
+            "failed to finalize scan intent"
+        );
+    }
+}
 
 /// Process one claimed intent: run the scan pipeline then finalize the row
 /// (`processClaimedIntent`).
@@ -535,12 +654,6 @@ pub async fn process_claimed_intent(
         .filter(|ms| *ms > 0)
         .map(|ms| start_lock_heartbeat(&ctx.db, intent, std::time::Duration::from_millis(ms)));
 
-    let deadline_message = format!(
-        "scan deadline of {}ms exceeded for artifact {}",
-        deadline_ms.unwrap_or_default(),
-        intent.artifact_id
-    );
-
     let outcome = observability::with_telemetry_context(intent.telemetry.clone(), async {
         let _guard = tracing::info_span!(
             "scan.outbox.process",
@@ -549,60 +662,14 @@ pub async fn process_claimed_intent(
             "scan.outbox.attempts" = intent.attempts,
         )
         .entered();
-        let scanning = crate::pipeline::process_scan(ctx, intent.artifact_id, scanner_runtime);
-        match deadline_ms {
-            Some(ms) if ms > 0 => {
-                tokio::time::timeout(std::time::Duration::from_millis(ms), scanning)
-                    .await
-                    .unwrap_or(Err(crate::WorkerError(deadline_message)))
-            }
-            _ => scanning.await,
-        }
+        scan_with_deadline(ctx, intent, scanner_runtime, deadline_ms).await
     })
     .await;
 
     match outcome {
-        Ok(()) => {
-            if let Err(db_err) = mark_succeeded(&ctx.db, intent).await {
-                tracing::error!(
-                    outbox_id = %intent.id,
-                    artifact_id = %intent.artifact_id,
-                    error = %db_err,
-                    "failed to finalize scan intent"
-                );
-            }
-        }
+        Ok(()) => record_successful_intent(ctx, intent).await,
         Err(scan_error) => {
-            tracing::error!(
-                artifact_id = %intent.artifact_id,
-                attempt = intent.attempts,
-                error = %scan_error,
-                "scan job failed"
-            );
-            if let Err(record_err) = crate::scan_results::record_scan_failure(
-                &ctx.db,
-                intent.artifact_id,
-                &scan_error.to_string(),
-            )
-            .await
-            {
-                tracing::error!(
-                    artifact_id = %intent.artifact_id,
-                    original_error = %scan_error,
-                    error = %record_err,
-                    "scan failure recording failed"
-                );
-            }
-            if let Err(db_err) =
-                mark_failed(&ctx.db, intent, &scan_error.to_string(), config_max_attempts).await
-            {
-                tracing::error!(
-                    outbox_id = %intent.id,
-                    artifact_id = %intent.artifact_id,
-                    error = %db_err,
-                    "failed to finalize scan intent"
-                );
-            }
+            record_failed_intent(ctx, intent, &scan_error, config_max_attempts).await;
         }
     }
 }

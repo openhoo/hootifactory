@@ -528,6 +528,10 @@ fn json_status(status: StatusCode, body: Value) -> RegistryResponse {
 
 /// Handle `PUT /:pod` (`handleCocoapodsPublish`): parse the multipart body,
 /// store the source archive immutably and commit the version.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear publish transaction keeps protocol ordering auditable"
+)]
 async fn handle_cocoapods_publish(
     pod: &str,
     req: RegistryRequest,
@@ -731,10 +735,11 @@ impl CocoapodsAdapter {
     /// Absolute hosted download URL for a pod version's source archive
     /// (`downloadUrl`).
     fn download_url(ctx: &RequestCtx, pod: &str, version: &str) -> String {
+        const PATH_SEGMENT_ENCODE: &percent_encoding::AsciiSet =
+            &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
         let filename = pod_artifact_filename(pod, version);
         let enc = |value: &str| {
-            percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC)
-                .to_string()
+            percent_encoding::utf8_percent_encode(value, PATH_SEGMENT_ENCODE).to_string()
         };
         format!("{}/pods/{}/{}/{}", Self::base_url(ctx), enc(pod), enc(version), enc(&filename))
     }

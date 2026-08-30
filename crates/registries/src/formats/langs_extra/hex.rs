@@ -708,6 +708,10 @@ impl HexAdapter {
     /// Publish handlers: read the release tarball, parse its metadata, reject
     /// a duplicate release, store the tarball immutably and commit the
     /// version (`handleHexPublish`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear publish transaction keeps protocol ordering auditable"
+    )]
     async fn publish(
         &self,
         req: RegistryRequest,

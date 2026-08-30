@@ -810,11 +810,12 @@ impl OpamAdapter {
 
     /// Absolute URL the opam `url.src` points at (`srcUrl`).
     fn src_url(&self, ctx: &RequestCtx, meta: &OpamVersionMeta) -> String {
+        const PATH_SEGMENT_ENCODE: &percent_encoding::AsciiSet =
+            &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
         let path = opam_archive_path(&meta.name, &meta.version, &meta.filename)
             .split('/')
             .map(|component| {
-                percent_encoding::utf8_percent_encode(component, percent_encoding::NON_ALPHANUMERIC)
-                    .to_string()
+                percent_encoding::utf8_percent_encode(component, PATH_SEGMENT_ENCODE).to_string()
             })
             .collect::<Vec<_>>()
             .join("/");

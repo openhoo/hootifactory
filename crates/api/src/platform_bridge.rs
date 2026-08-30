@@ -93,18 +93,16 @@ pub async fn create_repository(
     description: Option<&str>,
 ) -> Result<RepositoryRow, sqlx::Error> {
     let mount_path = format!("{mount_segment}/{org_slug}/{name}");
-    let kind_json = serde_json::to_value(kind).unwrap_or_default();
-    let visibility_json = serde_json::to_value(visibility).unwrap_or_default();
     sqlx::query_as::<_, RepositoryRow>(
         "INSERT INTO repositories \
          (org_id, name, module_id, kind, visibility, mount_path, storage_prefix, description, config) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'{}'::jsonb) RETURNING *",
+         VALUES ($1,$2,$3,$4::repo_kind,$5::visibility,$6,$7,$8,'{}'::jsonb) RETURNING *",
     )
     .bind(org_id)
     .bind(name)
     .bind(module_id)
-    .bind(kind_json)
-    .bind(visibility_json)
+    .bind(kind.as_str())
+    .bind(visibility.as_str())
     .bind(&mount_path)
     .bind(format!("{org_id}/{name}"))
     .bind(description)
@@ -126,15 +124,19 @@ pub enum CreateRepoOutcome {
     Rejected { status: StatusCode, code: &'static str, error: String },
 }
 
-/// The create-repository use case (`createRepositoryForPrincipal`):
-/// authorize `repository.create` on the org, validate name/module/kind/visibility
-/// against plugin capabilities, then insert.
-pub async fn create_repository_for_principal(
+fn create_repo_rejection(
+    status: StatusCode,
+    code: &'static str,
+    error: impl Into<String>,
+) -> CreateRepoOutcome {
+    CreateRepoOutcome::Rejected { status, code, error: error.into() }
+}
+
+async fn authorize_repository_create(
     state: &crate::state::AppState,
     principal: &types::Principal,
     org_id: uuid::Uuid,
-    request: &contracts::V1CreateRepositoryRequest,
-) -> CreateRepoOutcome {
+) -> Result<(), CreateRepoOutcome> {
     let decision = auth::authorize_permission(
         &state.db,
         principal,
@@ -145,104 +147,122 @@ pub async fn create_repository_for_principal(
             ..types::ResourceRef::system()
         },
     )
-    .await;
-    let decision = match decision {
-        Ok(d) => d,
-        Err(err) => {
-            tracing::error!(error = %err, "repository.create authorization failed");
-            return CreateRepoOutcome::Rejected {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "INTERNAL",
-                error: "internal server error".to_owned(),
-            };
-        }
-    };
-    if !decision.allowed {
-        let status_num = auth::http_status_for_denial(&decision);
-        let status = StatusCode::from_u16(status_num).unwrap_or(StatusCode::FORBIDDEN);
-        return CreateRepoOutcome::Rejected {
-            status,
-            code: if status == StatusCode::UNAUTHORIZED { "UNAUTHENTICATED" } else { "FORBIDDEN" },
-            error: decision.reason.clone().unwrap_or_else(|| {
-                if status == StatusCode::UNAUTHORIZED {
-                    "authentication required".to_owned()
-                } else {
-                    "access denied".to_owned()
-                }
-            }),
-        };
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "repository.create authorization failed");
+        create_repo_rejection(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL",
+            "internal server error",
+        )
+    })?;
+    if decision.allowed {
+        return Ok(());
     }
+    let status = StatusCode::from_u16(auth::http_status_for_denial(&decision))
+        .unwrap_or(StatusCode::FORBIDDEN);
+    let code = if status == StatusCode::UNAUTHORIZED { "UNAUTHENTICATED" } else { "FORBIDDEN" };
+    let default_error = if status == StatusCode::UNAUTHORIZED {
+        "authentication required"
+    } else {
+        "access denied"
+    };
+    Err(create_repo_rejection(
+        status,
+        code,
+        decision.reason.unwrap_or_else(|| default_error.to_owned()),
+    ))
+}
 
-    // Module resolution + capability gates (resolveCreateRepositoryRequest).
+fn repository_mount_segment(
+    state: &crate::state::AppState,
+    request: &contracts::V1CreateRepositoryRequest,
+) -> Result<String, CreateRepoOutcome> {
     let module_id = request.module_id.as_str();
     let Some(adapter) = state.plugins.lookup(module_id) else {
-        return CreateRepoOutcome::Rejected {
-            status: StatusCode::BAD_REQUEST,
-            code: "BAD_REQUEST",
-            error: format!("unsupported registry module '{module_id}'"),
-        };
+        return Err(create_repo_rejection(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            format!("unsupported registry module '{module_id}'"),
+        ));
     };
+    if !is_valid_repository_name(request.name.as_str()) {
+        return Err(create_repo_rejection(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "repository name must be path-safe: letters, numbers, dots, underscores, or dashes",
+        ));
+    }
     let descriptor = adapter.descriptor();
-    let name = request.name.as_str();
-    if !is_valid_repository_name(name) {
-        return CreateRepoOutcome::Rejected {
-            status: StatusCode::BAD_REQUEST,
-            code: "BAD_REQUEST",
-            error:
-                "repository name must be path-safe: letters, numbers, dots, underscores, or dashes"
-                    .to_owned(),
-        };
+    if request.kind == RepoKind::Proxy && !descriptor.capabilities.proxyable {
+        return Err(create_repo_rejection(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            format!("proxy repositories are not supported for registry module '{module_id}'"),
+        ));
     }
-    let kind = request.kind;
-    let visibility = request.visibility;
-    if kind == RepoKind::Proxy && !descriptor.capabilities.proxyable {
-        return CreateRepoOutcome::Rejected {
-            status: StatusCode::BAD_REQUEST,
-            code: "BAD_REQUEST",
-            error: format!(
-                "proxy repositories are not supported for registry module '{module_id}'"
-            ),
-        };
+    if request.kind == RepoKind::Virtual && !descriptor.capabilities.virtualizable {
+        return Err(create_repo_rejection(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            format!("virtual repositories are not supported for registry module '{module_id}'"),
+        ));
     }
-    if kind == RepoKind::Virtual && !descriptor.capabilities.virtualizable {
-        return CreateRepoOutcome::Rejected {
-            status: StatusCode::BAD_REQUEST,
-            code: "BAD_REQUEST",
-            error: format!(
-                "virtual repositories are not supported for registry module '{module_id}'"
-            ),
-        };
-    }
+    Ok(descriptor.mount_segment.to_owned())
+}
 
-    let org = match auth::get_organization_by_id(&state.db, org_id).await {
-        Ok(Some(org)) => org,
+async fn organization_slug(
+    state: &crate::state::AppState,
+    org_id: uuid::Uuid,
+) -> Result<String, CreateRepoOutcome> {
+    match auth::get_organization_by_id(&state.db, org_id).await {
+        Ok(Some(org)) => Ok(org.slug),
         Ok(None) => {
-            return CreateRepoOutcome::Rejected {
-                status: StatusCode::NOT_FOUND,
-                code: "NOT_FOUND",
-                error: "organization not found".to_owned(),
-            };
+            Err(create_repo_rejection(StatusCode::NOT_FOUND, "NOT_FOUND", "organization not found"))
         }
         Err(err) => {
             tracing::error!(error = %err, "org lookup failed");
-            return CreateRepoOutcome::Rejected {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "INTERNAL",
-                error: "internal server error".to_owned(),
-            };
+            Err(create_repo_rejection(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL",
+                "internal server error",
+            ))
         }
-    };
+    }
+}
 
+/// The create-repository use case (`createRepositoryForPrincipal`):
+/// authorize `repository.create` on the org, validate name/module/kind/visibility
+/// against plugin capabilities, then insert.
+pub async fn create_repository_for_principal(
+    state: &crate::state::AppState,
+    principal: &types::Principal,
+    org_id: uuid::Uuid,
+    request: &contracts::V1CreateRepositoryRequest,
+) -> CreateRepoOutcome {
+    if let Err(rejection) = authorize_repository_create(state, principal, org_id).await {
+        return rejection;
+    }
+    let mount_segment = match repository_mount_segment(state, request) {
+        Ok(segment) => segment,
+        Err(rejection) => return rejection,
+    };
+    let org_slug = match organization_slug(state, org_id).await {
+        Ok(slug) => slug,
+        Err(rejection) => return rejection,
+    };
+    let module_id = request.module_id.as_str();
+    let name = request.name.as_str();
     let description = request.description.as_ref().map(|d| d.as_str());
     match create_repository(
         &state.db,
         org_id,
-        &org.slug,
+        &org_slug,
         name,
         module_id,
-        descriptor.mount_segment,
-        kind,
-        visibility,
+        &mount_segment,
+        request.kind,
+        request.visibility,
         description,
     )
     .await
@@ -306,39 +326,45 @@ pub async fn add_virtual_member(
     virtual_repo_id: uuid::Uuid,
     member_repo_id: uuid::Uuid,
     position: i32,
+    max_members: u64,
 ) -> Result<(), VirtualMemberError> {
-    // Limit check mirrors TS `VirtualMemberLimitExceededError`.
-    let limit_row: (Option<i64>,) = sqlx::query_as(
-        "SELECT value::bigint FROM app_settings WHERE key = 'virtual_member_max' LIMIT 1",
-    )
-    .fetch_optional(db.pool())
-    .await
-    .map_err(VirtualMemberError::Db)?
-    .unwrap_or((None,));
+    let mut tx = db.pool().begin().await.map_err(VirtualMemberError::Db)?;
+    let parent: Option<(uuid::Uuid,)> =
+        sqlx::query_as("SELECT org_id FROM repositories WHERE id = $1 FOR UPDATE")
+            .bind(virtual_repo_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(VirtualMemberError::Db)?;
+    let member: Option<(uuid::Uuid,)> =
+        sqlx::query_as("SELECT org_id FROM repositories WHERE id = $1")
+            .bind(member_repo_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(VirtualMemberError::Db)?;
+    if matches!((parent, member), (Some((parent_org,)), Some((member_org,))) if parent_org != member_org)
+    {
+        return Err(VirtualMemberError::OrgMismatch);
+    }
     let count_row: (i64,) =
         sqlx::query_as("SELECT count(*) FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_repo_id)
-            .fetch_one(db.pool())
+            .fetch_one(&mut *tx)
             .await
             .map_err(VirtualMemberError::Db)?;
-    if let Some(max) = limit_row.0
-        && count_row.0 >= max
-    {
+    if count_row.0 >= i64::try_from(max_members).unwrap_or(i64::MAX) {
         return Err(VirtualMemberError::LimitExceeded);
     }
-    let result = sqlx::query(
+    sqlx::query(
         "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, position) \
-         VALUES ($1,$2,$3)",
+         VALUES ($1,$2,$3) ON CONFLICT (virtual_repo_id, member_repo_id) DO NOTHING",
     )
     .bind(virtual_repo_id)
     .bind(member_repo_id)
     .bind(position)
-    .execute(db.pool())
-    .await;
-    match result {
-        Ok(_) => Ok(()),
-        Err(err) => Err(VirtualMemberError::Db(err)),
-    }
+    .execute(&mut *tx)
+    .await
+    .map_err(VirtualMemberError::Db)?;
+    tx.commit().await.map_err(VirtualMemberError::Db)
 }
 
 #[derive(Debug)]

@@ -608,6 +608,10 @@ pub fn build_pub_version_metadata(plan: &PubUploadPlan, digest: &str) -> PubVers
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear upload transaction keeps protocol ordering auditable"
+)]
 async fn handle_pub_upload(req: RegistryRequest, ctx: &RequestCtx) -> RegistryResponse {
     let content_type =
         req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -624,7 +628,10 @@ async fn handle_pub_upload(req: RegistryRequest, ctx: &RequestCtx) -> RegistryRe
         };
     let plan = match parse_pub_upload_request(content_type.as_deref(), &body) {
         Ok(plan) => plan,
-        Err(err) => return pub_error_response(&err.code, &err.message, err.status),
+        Err(err) => {
+            tracing::warn!(code = %err.code, message = %err.message, status = %err.status, "pub upload rejected");
+            return pub_error_response(&err.code, &err.message, err.status);
+        }
     };
 
     let conflict_message =
@@ -1007,13 +1014,8 @@ impl RegistryPlugin for PubAdapter {
         match m.entry.handler_id {
             "publishNew" => {
                 let url = format!(
-                    "{}/api/packages/versions/newUpload",
-                    format!(
-                        "{}/{}/api/packages/versions/newUploadPlaceholder",
-                        ctx.base_url, ctx.repo.mount_path
-                    )
-                    .strip_suffix("/newUploadPlaceholder")
-                    .unwrap_or_default()
+                    "{}/{}/api/packages/versions/newUpload",
+                    ctx.base_url, ctx.repo.mount_path
                 );
                 pub_json_response(StatusCode::OK, json!({ "url": url, "fields": {} }))
             }

@@ -2,14 +2,15 @@
 //! `apps/api/src/middleware/request-safety.ts`: the `Content-Length` header is
 //! validated up front (invalid ⇒ 400, over-budget ⇒ 413) with the envelope
 //! keyed to the surface — registry-protocol paths get the OCI-style registry
-//! error, everything else the generic API JSON error. The actual stream cap is
-//! applied by [`crate::bootstrap_router`] via `DefaultBodyLimit` (parity with
-//! `Bun.serve({ maxRequestBodySize })`).
+//! error, everything else the generic API JSON error. Every body is also
+//! wrapped in `http_body_util::Limited`, including handlers that consume
+//! `Request` or `Body` directly and bypass Axum's extractor-only body limit.
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use hooti_core::{Errors, RegistryError, RegistryErrorCode};
+use http_body_util::Limited;
 use registry::RegistryPluginRegistry;
 
 use crate::error_response::ApiError;
@@ -63,6 +64,15 @@ pub fn is_explicit_app_path(path: &str, registry: &RegistryPluginRegistry) -> bo
     crate::registry_dispatch::is_registry_app_path(path, registry)
 }
 
+fn limit_request_body(
+    request: axum::http::Request<axum::body::Body>,
+    limit: usize,
+) -> axum::http::Request<axum::body::Body> {
+    let (parts, body) = request.into_parts();
+    let limited = axum::body::Body::new(Limited::new(body, limit));
+    axum::http::Request::from_parts(parts, limited)
+}
+
 /// The axum layer body (`enforceRequestBodyLimits`).
 pub async fn enforce_body_limits(
     State(state): State<AppState>,
@@ -73,7 +83,8 @@ pub async fn enforce_body_limits(
     let content_length = request.headers().get("content-length").and_then(|v| v.to_str().ok());
     let verdict = body_limit_verdict(state.env.registry.max_upload_bytes, content_length);
     if verdict == BodyLimitVerdict::Allow {
-        return Ok(next.run(request).await);
+        let limit = usize::try_from(state.env.registry.max_upload_bytes).unwrap_or(usize::MAX);
+        return Ok(next.run(limit_request_body(request, limit)).await);
     }
     // Registry-protocol uploads (any module's mount tree) get the registry
     // error envelope; everything else gets the generic API JSON envelope.
@@ -148,5 +159,17 @@ mod tests {
         assert!(is_explicit_app_path("/healthz", &registry));
         assert!(is_explicit_app_path("/readyz", &registry));
         assert!(!is_explicit_app_path("/npm/acme/pkg", &registry));
+    }
+
+    #[tokio::test]
+    async fn raw_request_bodies_are_hard_limited() {
+        let request = axum::http::Request::new(axum::body::Body::from("four"));
+        let body = limit_request_body(request, 3).into_body();
+        assert!(axum::body::to_bytes(body, usize::MAX).await.is_err());
+
+        let request = axum::http::Request::new(axum::body::Body::from("four"));
+        let body = limit_request_body(request, 4).into_body();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await;
+        assert!(matches!(bytes, Ok(ref value) if value == "four"));
     }
 }

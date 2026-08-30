@@ -1,37 +1,65 @@
-# Multi-stage build for the Hootifactory API + scan-worker (single image).
-# The same image runs the API (default) or the scan-worker (CMD override).
-FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4 AS build
-WORKDIR /app
-COPY package.json bun.lock tsconfig.base.json biome.json drizzle.config.ts ./
-COPY packages ./packages
-COPY apps ./apps
-COPY scripts ./scripts
-RUN bun install --frozen-lockfile
-# Build the web UI (served by the API via WEB_DIST).
-RUN cd apps/web && bun run build
+# syntax=docker/dockerfile:1
+# Multi-stage build for the Hootifactory binaries (single image).
+# The same image runs the API (default), the scan worker, the mail worker, or
+# the one-shot migration runner — selected by overriding the container command.
+#
+# Layer caching follows the cargo-chef pattern: `prepare` captures a recipe of
+# the workspace dependency graph, `cook` builds all dependencies in their own
+# cacheable layer, and only then are the workspace sources compiled.
+# cargo-chef is installed from crates.io at a pinned version (`--locked`)
+# instead of pulled as a prebuilt image.
 
-FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4 AS runtime
+FROM rust:1.95-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb AS chef
+RUN cargo install cargo-chef --version 0.1.78 --locked
+
+FROM rust:1.95-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb AS planner
+COPY --from=chef /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
 WORKDIR /app
-COPY package.json bun.lock tsconfig.base.json ./
-COPY packages ./packages
-COPY apps/api ./apps/api
-COPY apps/mail-worker ./apps/mail-worker
-COPY apps/scan-worker ./apps/scan-worker
-COPY apps/web/package.json ./apps/web/package.json
-COPY scripts/seed.ts ./scripts/seed.ts
-RUN bun install --production --frozen-lockfile \
-  --filter @hootifactory/api \
-  --filter @hootifactory/mail-worker \
-  --filter @hootifactory/scan-worker
-COPY --from=build /app/apps/web/dist ./apps/web/dist
-RUN find apps packages node_modules -type f \( -name '*.test.ts' -o -name '*.spec.ts' -o -name '*.test.tsx' -o -name '*.spec.tsx' \) -delete
-ENV NODE_ENV=production \
-    API_HOST=0.0.0.0 \
-    API_PORT=3000 \
-    WEB_DIST=/app/apps/web/dist
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM rust:1.95-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb AS deps
+COPY --from=chef /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
+
+FROM rust:1.95-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb AS builder
+COPY --from=chef /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+# The dependency layer above is reused unless the recipe changes; this step
+# compiles only the workspace crates themselves.
+COPY --from=deps /app/target /app/target
+RUN cargo build --release \
+    --bin hooti-api \
+    --bin hooti-scan-worker \
+    --bin hooti-mail-worker \
+    --bin hooti-migrate
+
+FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 AS runtime
+# bookworm-slim ships neither curl nor wget; curl is required for the
+# HEALTHCHECK below (and ca-certificates for outbound TLS).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=builder \
+     /app/target/release/hooti-api \
+     /app/target/release/hooti-scan-worker \
+     /app/target/release/hooti-mail-worker \
+     /app/target/release/hooti-migrate \
+     /usr/local/bin/
+RUN groupadd --gid 10001 nonroot \
+ && useradd --uid 10001 --gid nonroot --no-create-home --home-dir /nonexistent nonroot
+ENV API_HOST=0.0.0.0 \
+    API_PORT=3000
+USER nonroot
 EXPOSE 3000
-USER bun
-# Healthcheck hits the API readiness endpoint (/readyz verifies DB connectivity).
+# Readiness endpoint verifies DB connectivity.
 HEALTHCHECK --interval=15s --timeout=5s --retries=5 \
-  CMD bun -e "fetch('http://127.0.0.1:'+(process.env.API_PORT||3000)+'/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-CMD ["bun", "run", "apps/api/src/server.ts"]
+  CMD curl -fsS "http://127.0.0.1:${API_PORT:-3000}/readyz" || exit 1
+CMD ["hooti-api"]

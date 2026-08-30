@@ -118,24 +118,13 @@ async fn resolve_valid_grants(
         .collect())
 }
 
-/// Sync (link or provision) the OIDC user and their managed-group
-/// memberships (`syncOidcUser`).
-pub async fn sync_oidc_user(
-    db: &Db,
+async fn linked_oidc_user(
+    tx: &mut sqlx::PgConnection,
     input: &SyncOidcUserInput,
-    options: &SyncOidcUserOptions,
-) -> AuthResult<SyncedOidcUser> {
-    // Pre-check outside the tx mirrors the TS early throw shape.
-    let valid_grants = resolve_valid_grants(db, input).await?;
-    if valid_grants.is_empty() && !input.grants.is_empty() {
-        return Err(no_mapped_access_error(input));
-    }
-
-    let mut tx = db.pool().begin().await?;
-
-    // ---- identity link -------------------------------------------------
+) -> AuthResult<Option<UserRow>> {
     let linked: Option<UserRow> = sqlx::query_as(
-        "SELECT users.* FROM external_identities INNER JOIN users ON external_identities.user_id = users.id \
+        "SELECT users.* FROM external_identities \
+         INNER JOIN users ON external_identities.user_id = users.id \
          WHERE external_identities.provider = $1 AND external_identities.issuer = $2 \
            AND external_identities.subject = $3 LIMIT 1",
     )
@@ -144,203 +133,238 @@ pub async fn sync_oidc_user(
     .bind(&input.subject)
     .fetch_optional(&mut *tx)
     .await?;
-
-    let mut user: Option<UserRow> = linked;
-    if let Some(existing) = &user
-        && !existing.is_active
-    {
+    if linked.as_ref().is_some_and(|user| !user.is_active) {
         return Err(AuthError::internal("oidc: linked user is disabled"));
     }
-    if user.is_none() && valid_grants.is_empty() {
-        return Err(no_mapped_access_error(input));
-    }
+    Ok(linked)
+}
 
-    // ---- optional email-based linking ----------------------------------
-    if user.is_none()
-        && let Some(email) = &input.email
-    {
-        let existing: Option<UserRow> =
-            sqlx::query_as("SELECT * FROM users WHERE email = $1 LIMIT 1")
-                .bind(email)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if let Some(existing) = existing {
-            if !existing.is_active {
-                return Err(AuthError::internal("oidc: existing user is disabled"));
-            }
-            if !input.email_verified {
-                return Err(AuthError::internal("oidc: email claim is not verified"));
-            }
-            if !options.allow_existing_email_link {
-                return Err(AuthError::email_link_required(existing.id, existing.email.clone()));
-            }
-            if let Some(target) = options.target_user_id
-                && existing.id != target
-            {
-                return Err(AuthError::internal("oidc: email does not match the confirmed user"));
-            }
-            user = Some(existing);
-        }
+async fn email_link_candidate(
+    tx: &mut sqlx::PgConnection,
+    input: &SyncOidcUserInput,
+    options: &SyncOidcUserOptions,
+) -> AuthResult<Option<UserRow>> {
+    let Some(email) = &input.email else { return Ok(None) };
+    let existing: Option<UserRow> = sqlx::query_as("SELECT * FROM users WHERE email = $1 LIMIT 1")
+        .bind(email)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(existing) = existing else { return Ok(None) };
+    if !existing.is_active {
+        return Err(AuthError::internal("oidc: existing user is disabled"));
     }
+    if !input.email_verified {
+        return Err(AuthError::internal("oidc: email claim is not verified"));
+    }
+    if !options.allow_existing_email_link {
+        return Err(AuthError::email_link_required(existing.id, existing.email.clone()));
+    }
+    if options.target_user_id.is_some_and(|target| existing.id != target) {
+        return Err(AuthError::internal("oidc: email does not match the confirmed user"));
+    }
+    Ok(Some(existing))
+}
 
-    // ---- create or update the user row ----------------------------------
-    let user = match user {
-        None => {
-            let Some(email) = &input.email else {
-                return Err(AuthError::internal("oidc: email claim is required to create a user"));
-            };
-            if !input.email_verified {
-                return Err(AuthError::internal("oidc: email claim is not verified"));
-            }
-            let username = unique_username_in_tx(
-                &mut tx,
-                input.username.as_deref(),
-                email_local_part(email, &input.subject),
-            )
-            .await?;
-            let created: UserRow = sqlx::query_as(
-                "INSERT INTO users (email, username, display_name, password_hash, external_idp) \
-                 VALUES ($1,$2,$3,NULL,$4) RETURNING *",
-            )
-            .bind(email)
-            .bind(&username)
-            .bind(input.display_name.clone().or_else(|| Some(username.clone())))
-            .bind(
-                serde_json::to_value(UserExternalIdp {
-                    issuer: input.issuer.clone(),
-                    subject: input.subject.clone(),
-                })
-                .unwrap_or_default(),
-            )
-            .fetch_one(&mut *tx)
-            .await?;
-            created
-        }
-        Some(user) => {
-            sqlx::query(
-                "UPDATE users SET external_idp = $2, updated_at = now(), \
-                 display_name = COALESCE(display_name, $3) WHERE id = $1",
-            )
-            .bind(user.id)
-            .bind(
-                serde_json::to_value(UserExternalIdp {
-                    issuer: input.issuer.clone(),
-                    subject: input.subject.clone(),
-                })
-                .unwrap_or_default(),
-            )
-            .bind(input.display_name.clone())
-            .execute(&mut *tx)
-            .await?;
-            user
-        }
+async fn upsert_oidc_user(
+    tx: &mut sqlx::PgConnection,
+    input: &SyncOidcUserInput,
+    existing: Option<UserRow>,
+) -> AuthResult<UserRow> {
+    let external_idp = serde_json::to_value(UserExternalIdp {
+        issuer: input.issuer.clone(),
+        subject: input.subject.clone(),
+    })
+    .unwrap_or_default();
+    if let Some(user) = existing {
+        sqlx::query(
+            "UPDATE users SET external_idp = $2, updated_at = now(), \
+             display_name = COALESCE(display_name, $3) WHERE id = $1",
+        )
+        .bind(user.id)
+        .bind(external_idp)
+        .bind(input.display_name.clone())
+        .execute(&mut *tx)
+        .await?;
+        return Ok(user);
+    }
+    let Some(email) = &input.email else {
+        return Err(AuthError::internal("oidc: email claim is required to create a user"));
     };
+    if !input.email_verified {
+        return Err(AuthError::internal("oidc: email claim is not verified"));
+    }
+    let username = unique_username_in_tx(
+        tx,
+        input.username.as_deref(),
+        email_local_part(email, &input.subject),
+    )
+    .await?;
+    let user = sqlx::query_as(
+        "INSERT INTO users (email, username, display_name, password_hash, external_idp) \
+         VALUES ($1,$2,$3,NULL,$4) RETURNING *",
+    )
+    .bind(email)
+    .bind(&username)
+    .bind(input.display_name.clone().or_else(|| Some(username.clone())))
+    .bind(external_idp)
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(user)
+}
 
-    // ---- upsert the external identity ------------------------------------
-    let identity_row: Option<(Uuid,)> = sqlx::query_as(
+async fn upsert_external_identity(
+    tx: &mut sqlx::PgConnection,
+    input: &SyncOidcUserInput,
+    user_id: Uuid,
+) -> AuthResult<()> {
+    let identity: Option<(Uuid,)> = sqlx::query_as(
         "INSERT INTO external_identities (provider, issuer, subject, user_id, email, last_login_at) \
          VALUES ($1,$2,$3,$4,$5,now()) \
          ON CONFLICT (provider, issuer, subject) DO UPDATE SET \
            email = $5, last_login_at = now(), updated_at = now() \
-         WHERE external_identities.user_id = $4 \
-         RETURNING user_id",
+         WHERE external_identities.user_id = $4 RETURNING user_id",
     )
     .bind(OIDC_PROVIDER)
     .bind(&input.issuer)
     .bind(&input.subject)
-    .bind(user.id)
+    .bind(user_id)
     .bind(&input.email)
     .fetch_optional(&mut *tx)
     .await?;
-    if identity_row.map(|(id,)| id) != Some(user.id) {
+    if identity.map(|(id,)| id) != Some(user_id) {
         return Err(AuthError::internal("oidc: identity is linked to another user"));
     }
+    Ok(())
+}
 
-    // ---- org memberships --------------------------------------------------
-    let valid_org_ids: Vec<Uuid> = {
-        let mut ids: Vec<Uuid> = valid_grants.iter().map(|(_, org_id)| *org_id).collect();
-        ids.sort();
-        ids.dedup();
-        ids
-    };
-    if !valid_org_ids.is_empty() {
-        let mut qb =
-            sqlx::QueryBuilder::<sqlx::Postgres>::new("INSERT INTO memberships (org_id, user_id) ");
-        qb.push_values(valid_org_ids.iter(), |mut b, org_id| {
-            b.push_bind(*org_id).push_bind(user.id);
-        });
-        qb.push(" ON CONFLICT DO NOTHING");
-        qb.build().execute(&mut *tx).await?;
+async fn ensure_org_memberships(
+    tx: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    valid_grants: &[(OidcGroupGrant, Uuid)],
+) -> AuthResult<()> {
+    let mut org_ids: Vec<Uuid> = valid_grants.iter().map(|(_, org_id)| *org_id).collect();
+    org_ids.sort();
+    org_ids.dedup();
+    if org_ids.is_empty() {
+        return Ok(());
     }
+    let mut builder =
+        sqlx::QueryBuilder::<sqlx::Postgres>::new("INSERT INTO memberships (org_id, user_id) ");
+    builder.push_values(org_ids, |mut row, org_id| {
+        row.push_bind(org_id).push_bind(user_id);
+    });
+    builder.push(" ON CONFLICT DO NOTHING");
+    builder.build().execute(&mut *tx).await?;
+    Ok(())
+}
 
-    // ---- replace provider-managed group memberships ------------------------
+struct SyncMembership {
+    org_id: Uuid,
+    group_id: Uuid,
+}
+
+async fn resolve_managed_group(
+    tx: &mut sqlx::PgConnection,
+    issuer: &str,
+    grant: &OidcGroupGrant,
+    org_id: Uuid,
+) -> AuthResult<Uuid> {
+    let external_key = managed_group_external_key(issuer, &grant.group);
+    let existing: Option<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, managed_by, external_key FROM groups WHERE org_id = $1 AND slug = $2 LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(&grant.group)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((id, managed_by, stored_key)) = existing {
+        if managed_by.as_deref() != Some(OIDC_PROVIDER)
+            || stored_key.as_deref() != Some(external_key.as_str())
+        {
+            return Err(AuthError::internal(
+                "oidc: mapped group slug collides with an existing local group",
+            ));
+        }
+        return Ok(id);
+    }
+    let (group_id,) = sqlx::query_as(
+        "INSERT INTO groups (org_id, slug, display_name, managed_by, external_key) \
+         VALUES ($1,$2,$3,$4,$5) RETURNING id",
+    )
+    .bind(org_id)
+    .bind(&grant.group)
+    .bind(&grant.group)
+    .bind(OIDC_PROVIDER)
+    .bind(external_key)
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(group_id)
+}
+
+async fn replace_managed_group_memberships(
+    tx: &mut sqlx::PgConnection,
+    input: &SyncOidcUserInput,
+    user_id: Uuid,
+    valid_grants: &[(OidcGroupGrant, Uuid)],
+) -> AuthResult<()> {
     sqlx::query(
         "DELETE FROM group_memberships WHERE source = $1 AND provider = $1 AND external_key = $2 \
          AND user_id = $3",
     )
     .bind(OIDC_PROVIDER)
     .bind(&input.issuer)
-    .bind(user.id)
+    .bind(user_id)
     .execute(&mut *tx)
     .await?;
+    let mut memberships = Vec::new();
+    for (grant, org_id) in valid_grants {
+        let group_id = resolve_managed_group(tx, &input.issuer, grant, *org_id).await?;
+        memberships.push(SyncMembership { org_id: *org_id, group_id });
+    }
+    if memberships.is_empty() {
+        return Ok(());
+    }
+    let mut builder = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "INSERT INTO group_memberships \
+         (org_id, group_id, user_id, source, provider, external_key) ",
+    );
+    builder.push_values(memberships, |mut row, membership| {
+        row.push_bind(membership.org_id)
+            .push_bind(membership.group_id)
+            .push_bind(user_id)
+            .push_bind(OIDC_PROVIDER)
+            .push_bind(OIDC_PROVIDER)
+            .push_bind(&input.issuer);
+    });
+    builder.push(" ON CONFLICT DO NOTHING");
+    builder.build().execute(&mut *tx).await?;
+    Ok(())
+}
 
-    struct SyncMembership {
-        org_id: Uuid,
-        group_id: Uuid,
-    }
-    let mut synced_memberships: Vec<SyncMembership> = Vec::new();
-    for (grant, org_id) in &valid_grants {
-        let expected_external_key = managed_group_external_key(&input.issuer, &grant.group);
-        let existing_group: Option<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT id, managed_by, external_key FROM groups WHERE org_id = $1 AND slug = $2 LIMIT 1",
-        )
-        .bind(org_id)
-        .bind(&grant.group)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some((_, managed_by, external_key)) = &existing_group
-            && (managed_by.as_deref() != Some(OIDC_PROVIDER)
-                || external_key.as_deref() != Some(expected_external_key.as_str()))
-        {
-            return Err(AuthError::internal(
-                "oidc: mapped group slug collides with an existing local group",
-            ));
-        }
-        let group_id = match existing_group {
-            Some((group_id, _, _)) => group_id,
-            None => {
-                let (group_id,): (Uuid,) = sqlx::query_as(
-                    "INSERT INTO groups (org_id, slug, display_name, managed_by, external_key) \
-                     VALUES ($1,$2,$3,$4,$5) RETURNING id",
-                )
-                .bind(org_id)
-                .bind(&grant.group)
-                .bind(&grant.group)
-                .bind(OIDC_PROVIDER)
-                .bind(expected_external_key)
-                .fetch_one(&mut *tx)
-                .await?;
-                group_id
-            }
-        };
-        synced_memberships.push(SyncMembership { org_id: *org_id, group_id });
-    }
-    if !synced_memberships.is_empty() {
-        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "INSERT INTO group_memberships (org_id, group_id, user_id, source, provider, external_key) ",
-        );
-        qb.push_values(synced_memberships.iter(), |mut b, membership| {
-            b.push_bind(membership.org_id)
-                .push_bind(membership.group_id)
-                .push_bind(user.id)
-                .push_bind(OIDC_PROVIDER)
-                .push_bind(OIDC_PROVIDER)
-                .push_bind(&input.issuer);
-        });
-        qb.push(" ON CONFLICT DO NOTHING");
-        qb.build().execute(&mut *tx).await?;
+/// Sync (link or provision) the OIDC user and their managed-group
+/// memberships (`syncOidcUser`).
+pub async fn sync_oidc_user(
+    db: &Db,
+    input: &SyncOidcUserInput,
+    options: &SyncOidcUserOptions,
+) -> AuthResult<SyncedOidcUser> {
+    let valid_grants = resolve_valid_grants(db, input).await?;
+    if valid_grants.is_empty() && !input.grants.is_empty() {
+        return Err(no_mapped_access_error(input));
     }
 
+    let mut tx = db.pool().begin().await?;
+    let mut existing = linked_oidc_user(&mut tx, input).await?;
+    if existing.is_none() && valid_grants.is_empty() {
+        return Err(no_mapped_access_error(input));
+    }
+    if existing.is_none() {
+        existing = email_link_candidate(&mut tx, input, options).await?;
+    }
+    let user = upsert_oidc_user(&mut tx, input, existing).await?;
+    upsert_external_identity(&mut tx, input, user.id).await?;
+    ensure_org_memberships(&mut tx, user.id, &valid_grants).await?;
+    replace_managed_group_memberships(&mut tx, input, user.id, &valid_grants).await?;
     tx.commit().await?;
 
     if valid_grants.is_empty() {
@@ -348,7 +372,6 @@ pub async fn sync_oidc_user(
     }
     Ok(SyncedOidcUser { id: user.id, username: user.username })
 }
-
 fn email_local_part<'a>(email: &'a str, subject: &'a str) -> &'a str {
     email.split('@').next().unwrap_or(subject)
 }

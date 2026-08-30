@@ -12,6 +12,10 @@
 
 use sqlx::PgPool;
 
+// The production claim selects all ready rows. These tests therefore share a
+// single database-wide queue and must not race each other inside this binary.
+static CLAIM_LOOP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn database_url() -> Option<String> {
     std::env::var("DATABASE_URL").ok().filter(|url| !url.trim().is_empty())
 }
@@ -52,13 +56,14 @@ async fn seed_outbox_row(
     pool: &PgPool,
     tag: &str,
 ) -> (uuid::Uuid, uuid::Uuid, uuid::Uuid, uuid::Uuid) {
-    let org_id: (uuid::Uuid,) =
-        sqlx::query_as("INSERT INTO organizations (name, slug) VALUES ($1, $2) RETURNING id")
-            .bind(format!("scan-it-{tag}"))
-            .bind(format!("scan-it-{tag}"))
-            .fetch_one(pool)
-            .await
-            .unwrap();
+    let org_id: (uuid::Uuid,) = sqlx::query_as(
+        "INSERT INTO organizations (display_name, slug) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(format!("scan-it-{tag}"))
+    .bind(format!("scan-it-{tag}"))
+    .fetch_one(pool)
+    .await
+    .unwrap();
     let repo_id: (uuid::Uuid,) = sqlx::query_as(
         "INSERT INTO repositories (org_id, name, module_id, kind, visibility, mount_path, \
              storage_prefix, config) \
@@ -120,10 +125,23 @@ async fn cleanup(pool: &PgPool, org_id: uuid::Uuid) {
     let _ = sqlx::query("DELETE FROM organizations WHERE id = $1").bind(org_id).execute(pool).await;
 }
 
+async fn cleanup_stale_fixtures(pool: &PgPool) {
+    let org_ids: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM organizations WHERE slug LIKE 'scan-it-%'")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    for org_id in org_ids {
+        cleanup(pool, org_id).await;
+    }
+}
+
 #[tokio::test]
 async fn claims_pending_rows_with_monotonic_attempt_tokens() {
+    let _suite_guard = CLAIM_LOOP_LOCK.lock().await;
     let Some(db_handle) = connect_db().await else { return };
     let pool = db_handle.pool().clone();
+    cleanup_stale_fixtures(&pool).await;
     let tag = uuid::Uuid::new_v4().simple().to_string();
     let (org_id, _repo_id, artifact_id, outbox_id) = seed_outbox_row(&pool, &tag).await;
 
@@ -147,8 +165,10 @@ async fn claims_pending_rows_with_monotonic_attempt_tokens() {
 
 #[tokio::test]
 async fn terminal_write_is_fenced_to_the_claimed_attempt() {
+    let _suite_guard = CLAIM_LOOP_LOCK.lock().await;
     let Some(db_handle) = connect_db().await else { return };
     let pool = db_handle.pool().clone();
+    cleanup_stale_fixtures(&pool).await;
     let tag = uuid::Uuid::new_v4().simple().to_string();
     let (org_id, _repo_id, _artifact_id, outbox_id) = seed_outbox_row(&pool, &tag).await;
 
@@ -158,7 +178,8 @@ async fn terminal_write_is_fenced_to_the_claimed_attempt() {
     // Simulate a reclaim flipping the row underneath the stale worker: the
     // fenced success UPDATE must match nothing and the row must stay pending.
     sqlx::query(
-        "UPDATE scan_outbox SET status = 'pending', locked_at = NULL, last_error = NULL, \
+        "UPDATE scan_outbox SET status = 'pending', locked_at = NULL, \
+             last_error = 'reclaimed by test', \
              next_attempt_at = now() WHERE id = $1",
     )
     .bind(outbox_id)
@@ -176,8 +197,10 @@ async fn terminal_write_is_fenced_to_the_claimed_attempt() {
 
 #[tokio::test]
 async fn reclaim_flips_stuck_rows_past_the_timeout() {
+    let _suite_guard = CLAIM_LOOP_LOCK.lock().await;
     let Some(db_handle) = connect_db().await else { return };
     let pool = db_handle.pool().clone();
+    cleanup_stale_fixtures(&pool).await;
     let tag = uuid::Uuid::new_v4().simple().to_string();
     let (org_id, _repo_id, _artifact_id, outbox_id) = seed_outbox_row(&pool, &tag).await;
 
@@ -225,7 +248,7 @@ fn pipeline_context(
     let mut plugin_registry = RegistryPluginRegistry::new();
     registry_runtime::load_configured(
         &mut plugin_registry,
-        registries::manifest::BUILTIN_MANIFEST,
+        registry_runtime::BUILTIN_MANIFEST,
         None,
     )
     .unwrap();

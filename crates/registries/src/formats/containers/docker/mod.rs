@@ -65,16 +65,22 @@ fn permission_action(method: &Method, handler_id: &str) -> types::Action {
     }
 }
 
-/// Repo-relative query string split into decoded-free `(key, value)` pairs,
-/// matching the pre-split seam the tag/referrer parsers expect.
+/// Repo-relative query string split into decoded `(key, value)` pairs,
+/// matching `URLSearchParams` semantics from the TypeScript runtime.
 fn query_pairs(req: &registry::RegistryRequest) -> Vec<(String, String)> {
     let Some(query) = req.uri().query() else { return Vec::new() };
+    let decode = |value: &str| {
+        percent_encoding::percent_decode_str(value)
+            .decode_utf8()
+            .map(|decoded| decoded.replace('+', " "))
+            .unwrap_or_else(|_| value.replace('+', " "))
+    };
     query
         .split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| match pair.split_once('=') {
-            Some((key, value)) => (key.to_string(), value.to_string()),
-            None => (pair.to_string(), String::new()),
+            Some((key, value)) => (decode(key), decode(value)),
+            None => (decode(pair), String::new()),
         })
         .collect()
 }
@@ -228,7 +234,7 @@ impl RegistryPlugin for DockerPlugin {
             "getBlob" => {
                 let image = m.param("name").unwrap_or_default().to_string();
                 let digest = m.param("digest").unwrap_or_default().to_string();
-                blobs::get_blob(&ctx, &image, &digest).await
+                blobs::get_blob(&ctx, &image, &digest, req.headers()).await
             }
             "deleteBlob" => {
                 let image = m.param("name").unwrap_or_default().to_string();

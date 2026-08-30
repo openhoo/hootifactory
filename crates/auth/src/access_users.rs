@@ -249,6 +249,144 @@ async fn snapshot_access_for_deactivation(
 /// consume it. Referenced rows deleted while inactive are skipped rather than
 /// failing reactivation; duplicates are ignored via ON CONFLICT; granters
 /// deleted while inactive become NULL (ON DELETE SET NULL FK parity).
+async fn existing_ids(
+    tx: &mut sqlx::PgConnection,
+    table: &'static str,
+    ids: &[Uuid],
+) -> AuthResult<std::collections::HashSet<Uuid>> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let query = match table {
+        "organizations" => "SELECT id FROM organizations WHERE id IN (",
+        "repositories" => "SELECT id FROM repositories WHERE id IN (",
+        "api_tokens" => "SELECT id FROM api_tokens WHERE id IN (",
+        "users" => "SELECT id FROM users WHERE id IN (",
+        _ => unreachable!("fixed restore table"),
+    };
+    let mut builder = sqlx::QueryBuilder::<sqlx::Postgres>::new(query);
+    let mut separated = builder.separated(", ");
+    for id in ids {
+        separated.push_bind(*id);
+    }
+    builder.push(")");
+    let rows: Vec<(Uuid,)> = builder.build_query_as().fetch_all(&mut *tx).await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+async fn restore_memberships(
+    tx: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    memberships: &[db::DeactivatedMembershipSnapshot],
+    existing_orgs: &std::collections::HashSet<Uuid>,
+) -> AuthResult<()> {
+    let values: Vec<Uuid> = memberships
+        .iter()
+        .filter(|membership| existing_orgs.contains(&membership.org_id))
+        .map(|membership| membership.org_id)
+        .collect();
+    if values.is_empty() {
+        return Ok(());
+    }
+    let mut builder =
+        sqlx::QueryBuilder::<sqlx::Postgres>::new("INSERT INTO memberships (org_id, user_id) ");
+    builder.push_values(values, |mut row, org_id| {
+        row.push_bind(org_id).push_bind(user_id);
+    });
+    builder.push(" ON CONFLICT DO NOTHING");
+    builder.build().execute(&mut *tx).await?;
+    Ok(())
+}
+
+async fn restore_group_memberships(
+    tx: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    memberships: &[db::DeactivatedGroupMembershipSnapshot],
+) -> AuthResult<()> {
+    let group_ids = unique_ids(memberships.iter().map(|membership| Some(membership.group_id)));
+    if group_ids.is_empty() {
+        return Ok(());
+    }
+    let mut builder =
+        sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT id, org_id FROM groups WHERE id IN (");
+    let mut separated = builder.separated(", ");
+    for id in &group_ids {
+        separated.push_bind(*id);
+    }
+    builder.push(")");
+    let existing: std::collections::HashSet<(Uuid, Uuid)> =
+        builder.build_query_as::<(Uuid, Uuid)>().fetch_all(&mut *tx).await?.into_iter().collect();
+    let values: Vec<_> = memberships
+        .iter()
+        .filter(|membership| existing.contains(&(membership.org_id, membership.group_id)))
+        .collect();
+    if values.is_empty() {
+        return Ok(());
+    }
+    let mut builder = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "INSERT INTO group_memberships \
+         (org_id, group_id, user_id, source, provider, external_key) ",
+    );
+    builder.push_values(values, |mut row, membership| {
+        row.push_bind(membership.org_id)
+            .push_bind(membership.group_id)
+            .push_bind(user_id)
+            .push_bind(&membership.source)
+            .push_bind(&membership.provider)
+            .push_bind(&membership.external_key);
+    });
+    builder.push(" ON CONFLICT DO NOTHING");
+    builder.build().execute(&mut *tx).await?;
+    Ok(())
+}
+
+async fn restore_permission_grants(
+    tx: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    grants: &[db::DeactivatedPermissionGrantSnapshot],
+    existing_orgs: &std::collections::HashSet<Uuid>,
+) -> AuthResult<()> {
+    let repository_ids = unique_ids(grants.iter().map(|grant| grant.repository_id));
+    let token_ids = unique_ids(grants.iter().map(|grant| grant.target_token_id));
+    let granter_ids = unique_ids(grants.iter().map(|grant| grant.granted_by_user_id));
+    let repositories = existing_ids(tx, "repositories", &repository_ids).await?;
+    let tokens = existing_ids(tx, "api_tokens", &token_ids).await?;
+    let granters = existing_ids(tx, "users", &granter_ids).await?;
+    let values: Vec<_> = grants
+        .iter()
+        .filter(|grant| {
+            grant.org_id.is_none_or(|id| existing_orgs.contains(&id))
+                && grant.repository_id.is_none_or(|id| repositories.contains(&id))
+                && grant.target_token_id.is_none_or(|id| tokens.contains(&id))
+        })
+        .collect();
+    if values.is_empty() {
+        return Ok(());
+    }
+    let mut builder = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "INSERT INTO permission_grants (user_id, org_id, permission, repository_id, \
+         repository_pattern, package_pattern, artifact_pattern, policy, token_target, \
+         target_token_id, granted_by_user_id, source) ",
+    );
+    builder.push_values(values, |mut row, grant| {
+        row.push_bind(user_id)
+            .push_bind(grant.org_id)
+            .push_bind(&grant.permission)
+            .push_bind(grant.repository_id)
+            .push_bind(&grant.repository_pattern)
+            .push_bind(&grant.package_pattern)
+            .push_bind(&grant.artifact_pattern)
+            .push_bind(&grant.policy)
+            .push_bind(&grant.token_target)
+            .push_bind(grant.target_token_id)
+            .push_bind(grant.granted_by_user_id.filter(|id| granters.contains(id)))
+            .push_bind(&grant.source);
+    });
+    builder.push(" ON CONFLICT DO NOTHING");
+    builder.build().execute(&mut *tx).await?;
+    Ok(())
+}
+
 async fn restore_access_from_snapshot(
     tx: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -260,160 +398,18 @@ async fn restore_access_from_snapshot(
             .await?;
     let Some(snapshot) = snapshot else { return Ok(()) };
 
-    // ---- orgs ---------------------------------------------------------
     let org_ids = unique_ids(
         snapshot
             .memberships
             .iter()
-            .map(|m| Some(m.org_id))
-            .chain(snapshot.permission_grants.iter().map(|g| g.org_id)),
+            .map(|membership| Some(membership.org_id))
+            .chain(snapshot.permission_grants.iter().map(|grant| grant.org_id)),
     );
-    let mut existing_orgs: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    if !org_ids.is_empty() {
-        let mut qb =
-            sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM organizations WHERE id IN (");
-        let mut sep = qb.separated(", ");
-        for id in &org_ids {
-            sep.push_bind(*id);
-        }
-        qb.push(")");
-        let rows: Vec<(Uuid,)> = qb.build_query_as().fetch_all(&mut *tx).await?;
-        existing_orgs.extend(rows.into_iter().map(|(id,)| id));
-    }
-
-    let membership_values: Vec<Uuid> = snapshot
-        .memberships
-        .iter()
-        .filter(|m| existing_orgs.contains(&m.org_id))
-        .map(|m| m.org_id)
-        .collect();
-    if !membership_values.is_empty() {
-        let mut qb =
-            sqlx::QueryBuilder::<sqlx::Postgres>::new("INSERT INTO memberships (org_id, user_id) ");
-        qb.push_values(membership_values.iter(), |mut b, org_id| {
-            b.push_bind(*org_id).push_bind(user_id);
-        });
-        qb.push(" ON CONFLICT DO NOTHING");
-        qb.build().execute(&mut *tx).await?;
-    }
-
-    // ---- groups -------------------------------------------------------
-    let group_ids = unique_ids(snapshot.group_memberships.iter().map(|g| Some(g.group_id)));
-    let mut existing_groups: std::collections::HashSet<(Uuid, Uuid)> =
-        std::collections::HashSet::new();
-    if !group_ids.is_empty() {
-        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "SELECT id, org_id FROM groups WHERE id IN (",
-        );
-        let mut sep = qb.separated(", ");
-        for id in &group_ids {
-            sep.push_bind(*id);
-        }
-        qb.push(")");
-        let rows: Vec<(Uuid, Uuid)> = qb.build_query_as().fetch_all(&mut *tx).await?;
-        existing_groups.extend(rows);
-    }
-    let group_values: Vec<&db::DeactivatedGroupMembershipSnapshot> = snapshot
-        .group_memberships
-        .iter()
-        .filter(|g| existing_groups.contains(&(g.org_id, g.group_id)))
-        .collect();
-    if !group_values.is_empty() {
-        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "INSERT INTO group_memberships (org_id, group_id, user_id, source, provider, external_key) ",
-        );
-        qb.push_values(group_values.iter(), |mut b, g| {
-            b.push_bind(g.org_id)
-                .push_bind(g.group_id)
-                .push_bind(user_id)
-                .push_bind(&g.source)
-                .push_bind(&g.provider)
-                .push_bind(&g.external_key);
-        });
-        qb.push(" ON CONFLICT DO NOTHING");
-        qb.build().execute(&mut *tx).await?;
-    }
-
-    // ---- repositories / target tokens / granters ----------------------
-    let repository_ids = unique_ids(snapshot.permission_grants.iter().map(|g| g.repository_id));
-    let mut existing_repositories: std::collections::HashSet<Uuid> =
-        std::collections::HashSet::new();
-    if !repository_ids.is_empty() {
-        let mut qb =
-            sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM repositories WHERE id IN (");
-        let mut sep = qb.separated(", ");
-        for id in &repository_ids {
-            sep.push_bind(*id);
-        }
-        qb.push(")");
-        let rows: Vec<(Uuid,)> = qb.build_query_as().fetch_all(&mut *tx).await?;
-        existing_repositories.extend(rows.into_iter().map(|(id,)| id));
-    }
-    let target_token_ids = unique_ids(snapshot.permission_grants.iter().map(|g| g.target_token_id));
-    let mut existing_target_tokens: std::collections::HashSet<Uuid> =
-        std::collections::HashSet::new();
-    if !target_token_ids.is_empty() {
-        let mut qb =
-            sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM api_tokens WHERE id IN (");
-        let mut sep = qb.separated(", ");
-        for id in &target_token_ids {
-            sep.push_bind(*id);
-        }
-        qb.push(")");
-        let rows: Vec<(Uuid,)> = qb.build_query_as().fetch_all(&mut *tx).await?;
-        existing_target_tokens.extend(rows.into_iter().map(|(id,)| id));
-    }
-    let granter_ids = unique_ids(snapshot.permission_grants.iter().map(|g| g.granted_by_user_id));
-    let mut existing_granters: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    if !granter_ids.is_empty() {
-        let mut qb =
-            sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM users WHERE id IN (");
-        let mut sep = qb.separated(", ");
-        for id in &granter_ids {
-            sep.push_bind(*id);
-        }
-        qb.push(")");
-        let rows: Vec<(Uuid,)> = qb.build_query_as().fetch_all(&mut *tx).await?;
-        existing_granters.extend(rows.into_iter().map(|(id,)| id));
-    }
-
-    let grant_values: Vec<&db::DeactivatedPermissionGrantSnapshot> = snapshot
-        .permission_grants
-        .iter()
-        .filter(|g| {
-            (g.org_id.is_none() || g.org_id.is_some_and(|o| existing_orgs.contains(&o)))
-                && (g.repository_id.is_none()
-                    || g.repository_id.is_some_and(|r| existing_repositories.contains(&r)))
-                && (g.target_token_id.is_none()
-                    || g.target_token_id.is_some_and(|t| existing_target_tokens.contains(&t)))
-        })
-        .collect();
-    if !grant_values.is_empty() {
-        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "INSERT INTO permission_grants (user_id, org_id, permission, repository_id, \
-             repository_pattern, package_pattern, artifact_pattern, policy, token_target, \
-             target_token_id, granted_by_user_id, source) ",
-        );
-        qb.push_values(grant_values.iter(), |mut b, g| {
-            b.push_bind(user_id)
-                .push_bind(g.org_id)
-                .push_bind(&g.permission)
-                .push_bind(g.repository_id)
-                .push_bind(&g.repository_pattern)
-                .push_bind(&g.package_pattern)
-                .push_bind(&g.artifact_pattern)
-                .push_bind(&g.policy)
-                .push_bind(&g.token_target)
-                .push_bind(g.target_token_id)
-                .push_bind(g.granted_by_user_id.filter(|id| existing_granters.contains(id)))
-                .push_bind(&g.source);
-        });
-        qb.push(" ON CONFLICT DO NOTHING");
-        qb.build().execute(&mut *tx).await?;
-    }
-    Ok(())
+    let existing_orgs = existing_ids(tx, "organizations", &org_ids).await?;
+    restore_memberships(tx, user_id, &snapshot.memberships, &existing_orgs).await?;
+    restore_group_memberships(tx, user_id, &snapshot.group_memberships).await?;
+    restore_permission_grants(tx, user_id, &snapshot.permission_grants, &existing_orgs).await
 }
-
 /// Members of an org joined with their user rows (`listOrgMembers`).
 pub async fn list_org_members(db: &Db, org_id: Uuid) -> AuthResult<Vec<(MembershipRow, UserRow)>> {
     let memberships: Vec<MembershipRow> =

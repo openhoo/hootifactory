@@ -26,8 +26,7 @@ use registry::{
     PackageRuleOptions, PatchDecision, PatchUpdate, Permission, RegistryPlugin, RegistryRequest,
     RegistryResponse, RequestCtx, RouteEntry, RouteMatch, ScanProvider, ServeRegistryBlobOptions,
     StoreBlobStreamWithRefInput, VersionWriteInput, artifact_rule, basic_auth_challenge, by_params,
-    json_response_with_etag, package_rule, registry_error_to_module_response, serve_asset_blob,
-    text_response_with_etag,
+    package_rule, registry_error_to_module_response, serve_asset_blob, text_response_with_etag,
 };
 use serde_json::{Map, Value, json};
 
@@ -593,17 +592,19 @@ enum AddFileResult {
 /// `handlePypiUpload`.
 pub async fn handle_pypi_upload(
     req_body: Body,
+    content_type: Option<http::HeaderValue>,
     ctx: &RequestCtx,
 ) -> Result<RegistryResponse, RegistryError> {
-    let plan = match extract_and_parse_upload(req_body, ctx.limits.max_upload_bytes).await {
-        Ok(plan) => plan,
-        Err(UploadParseError::Error(error)) => {
-            return Ok(json_response(StatusCode::BAD_REQUEST, &json!({ "error": error })));
-        }
-        Err(UploadParseError::Message(message)) => {
-            return Ok(message_response(StatusCode::BAD_REQUEST, message));
-        }
-    };
+    let plan =
+        match extract_and_parse_upload(req_body, content_type, ctx.limits.max_upload_bytes).await {
+            Ok(plan) => plan,
+            Err(UploadParseError::Error(error)) => {
+                return Ok(json_response(StatusCode::BAD_REQUEST, &json!({ "error": error })));
+            }
+            Err(UploadParseError::Message(message)) => {
+                return Ok(message_response(StatusCode::BAD_REQUEST, message));
+            }
+        };
 
     // PyPI files are immutable: reject a re-upload of an existing filename,
     // including files hidden by retention.
@@ -619,6 +620,15 @@ pub async fn handle_pypi_upload(
     };
     if existing.as_ref().map(|row| row.deleted_at.is_some()).unwrap_or(false) {
         return Ok(message_response(StatusCode::CONFLICT, "Release version already exists."));
+    }
+
+    if let Some(expected) = &plan.expected_digest
+        && hooti_core::compute_digest(&plan.content).as_str() != expected
+    {
+        return Ok(message_response(
+            StatusCode::BAD_REQUEST,
+            "sha256_digest does not match uploaded content",
+        ));
     }
 
     let stored = match ctx
@@ -812,16 +822,18 @@ fn metadata_to_value(metadata: &PypiVersionMetadata) -> Value {
 /// Extract the multipart form and validate the upload payload.
 async fn extract_and_parse_upload(
     req_body: Body,
+    content_type: Option<http::HeaderValue>,
     max_bytes: u64,
 ) -> Result<PypiUploadPlan, UploadParseError> {
     use axum::extract::FromRequest;
     use axum::extract::multipart::Multipart;
 
-    let request = http::Request::builder()
-        .method(Method::POST)
-        .uri("/")
-        .body(req_body)
-        .map_err(|_| UploadParseError::Error("invalid multipart upload"))?;
+    let mut builder = http::Request::builder().method(Method::POST).uri("/");
+    if let Some(content_type) = content_type {
+        builder = builder.header(http::header::CONTENT_TYPE, content_type);
+    }
+    let request =
+        builder.body(req_body).map_err(|_| UploadParseError::Error("invalid multipart upload"))?;
     let mut multipart = Multipart::from_request(request, &())
         .await
         .map_err(|_| UploadParseError::Error("invalid multipart upload"))?;
@@ -952,16 +964,14 @@ impl PypiAdapter {
     /// 308 redirect appending the trailing slash (PEP 503 clients expect it).
     // invariant: location derives from validated route/repo path segments
     #[allow(clippy::expect_used)]
-    fn redirect_to_slash(&self, m: &RouteMatch, ctx: &RequestCtx) -> Option<RegistryResponse> {
-        if m.path.ends_with('/') {
+    fn redirect_to_slash(&self, request_path: &str) -> Option<RegistryResponse> {
+        if request_path.ends_with('/') {
             return None;
         }
-        let absolute =
-            format!("/{}/{}{}", self.descriptor.mount_segment, ctx.repo.mount_path, m.path);
         Some(
             http::Response::builder()
                 .status(StatusCode::PERMANENT_REDIRECT)
-                .header(http::header::LOCATION, format!("{absolute}/"))
+                .header(http::header::LOCATION, format!("{request_path}/"))
                 .body(Body::empty())
                 .expect("redirect response"),
         )
@@ -1038,9 +1048,13 @@ impl PypiAdapter {
         let accept = req_headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok());
         if preferred_simple_response(accept) == "json" {
             let version_refs: Vec<&str> = versions.iter().map(|row| row.version.as_str()).collect();
-            Ok(json_response_with_etag(
+            let body = build_simple_project_json(&name, &version_refs, &files).to_string();
+            let etag = registry::text_etag(&body);
+            Ok(registry::response_with_etag(
                 req_headers,
-                &build_simple_project_json(&name, &version_refs, &files),
+                Bytes::from(body),
+                &[("content-type", SIMPLE_JSON_CONTENT_TYPE), ("vary", "Accept")],
+                &etag,
             ))
         } else {
             Ok(text_response_with_etag(
@@ -1125,12 +1139,12 @@ impl RegistryPlugin for PypiAdapter {
     ) -> RegistryResponse {
         let kind = ErrorResponseKind::SingleError;
         let result: Result<RegistryResponse, RegistryError> = match m.entry.handler_id {
-            "simpleRoot" => match self.redirect_to_slash(&m, &ctx) {
+            "simpleRoot" => match self.redirect_to_slash(req.uri().path()) {
                 Some(response) => Ok(response),
                 None => self.simple_root(req.headers(), &ctx).await,
             },
             "simpleProject" => {
-                if let Some(response) = self.redirect_to_slash(&m, &ctx) {
+                if let Some(response) = self.redirect_to_slash(req.uri().path()) {
                     return response;
                 }
                 let project = m.param("project").unwrap_or_default().to_string();
@@ -1141,8 +1155,9 @@ impl RegistryPlugin for PypiAdapter {
                 self.download(&filename, &ctx).await
             }
             "upload" => {
+                let content_type = req.headers().get(http::header::CONTENT_TYPE).cloned();
                 let body = std::mem::replace(req.body_mut(), Body::empty());
-                let response = handle_pypi_upload(body, &ctx).await;
+                let response = handle_pypi_upload(body, content_type, &ctx).await;
                 let succeeded =
                     response.as_ref().map(|res| res.status().is_success()).unwrap_or(false);
                 if succeeded {

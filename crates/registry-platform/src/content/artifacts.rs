@@ -162,11 +162,25 @@ pub(crate) async fn build_blob_response(
 ) -> Result<registry::RegistryResponse, hooti_core::RegistryError> {
     let key = cas_storage_key(&directive.digest)?;
     let body_bytes = storage.get_bytes(&key).await.map_err(|e| internal("blob read", e))?;
+    let full_size = i64::try_from(body_bytes.len()).map_err(|e| internal("blob size", e))?;
+    let (status, response_bytes, content_range) = match directive.byte_range {
+        Some((start, end)) => {
+            let start = usize::try_from(start).map_err(|e| internal("range start", e))?;
+            let end = usize::try_from(end).map_err(|e| internal("range end", e))?;
+            (
+                http::StatusCode::PARTIAL_CONTENT,
+                body_bytes.slice(start..=end),
+                Some(format!("bytes {start}-{end}/{full_size}")),
+            )
+        }
+        None => (http::StatusCode::OK, body_bytes, None),
+    };
 
     let mut builder = http::Response::builder()
-        .status(http::StatusCode::OK)
+        .status(status)
         .header("cache-control", cache_control)
         .header("content-type", &directive.content_type)
+        .header("content-length", response_bytes.len())
         .header("etag", format!("\"{}\"", directive.digest))
         // Security dispositions last and non-negotiable.
         .header(
@@ -179,13 +193,16 @@ pub(crate) async fn build_blob_response(
             ),
         )
         .header("x-content-type-options", "nosniff");
+    if let Some(content_range) = content_range {
+        builder = builder.header("content-range", content_range);
+    }
     for (name, value) in &directive.extra_headers {
         let protected = PROTECTED_BLOB_HEADERS.iter().any(|p| name.eq_ignore_ascii_case(p));
         if !protected {
             builder = builder.header(name.as_str(), value.as_str());
         }
     }
-    builder.body(axum::body::Body::from(body_bytes)).map_err(|e| internal("blob response", e))
+    builder.body(axum::body::Body::from(response_bytes)).map_err(|e| internal("blob response", e))
 }
 
 #[cfg(test)]

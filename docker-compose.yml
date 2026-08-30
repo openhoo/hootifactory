@@ -1,14 +1,11 @@
 # Local dev infrastructure for Hootifactory.
 # Brings up Postgres + MinIO (S3) and creates the artifact bucket.
-# Run the api/web/scan-worker locally with `bun run dev` against these,
+# Run the api/workers locally with `cargo run -p hooti-api` etc. against these,
 # or run the full stack with: docker compose --profile app up --build
 x-app-env: &app-env
-  # This is a LOCAL demo stack: run it in development mode so the production
-  # secret-guard (which forbids these well-known dev credentials and requires a
-  # configured registry JWT keypair) does not block startup. A real deployment
-  # uses the image's NODE_ENV=production default with real secrets, where the
-  # guard is enforced.
-  NODE_ENV: development
+  # Local demo stack credentials. Production deployments provide real secrets;
+  # the config guard refuses dev defaults once APP_PUBLIC_URL indicates a
+  # public deployment.
   DATABASE_URL: postgres://${COMPOSE_POSTGRES_USER:-hootifactory}:${COMPOSE_POSTGRES_PASSWORD:-hootifactory}@postgres:5432/${COMPOSE_POSTGRES_DB:-hootifactory}
   S3_ENDPOINT: http://minio:9000
   S3_FORCE_PATH_STYLE: "true"
@@ -122,7 +119,7 @@ services:
   migrate:
     profiles: ["app"]
     build: .
-    command: ["bun", "run", "db:migrate"]
+    command: ["hooti-migrate"]
     environment: *app-env
     depends_on:
       postgres:
@@ -131,6 +128,7 @@ services:
   api:
     profiles: ["app"]
     build: .
+    command: ["hooti-api"]
     restart: unless-stopped
     environment:
       <<: *app-env
@@ -150,8 +148,8 @@ services:
   mail-worker:
     profiles: ["app"]
     build: .
+    command: ["hooti-mail-worker"]
     restart: unless-stopped
-    command: ["bun", "run", "apps/mail-worker/src/worker.ts"]
     environment:
       <<: *app-env
       WORKER_PORT: "3001"
@@ -163,7 +161,7 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:'+(process.env.WORKER_PORT||3001)+'/worker/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${WORKER_PORT:-3001}/worker/healthz || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -171,8 +169,8 @@ services:
   scan-worker:
     profiles: ["app"]
     build: .
+    command: ["hooti-scan-worker"]
     restart: unless-stopped
-    command: ["bun", "run", "apps/scan-worker/src/worker.ts"]
     environment:
       <<: *app-env
       WORKER_PORT: "3002"
@@ -185,7 +183,7 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:'+(process.env.WORKER_PORT||3002)+'/worker/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${WORKER_PORT:-3002}/worker/healthz || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5

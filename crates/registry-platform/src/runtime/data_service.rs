@@ -16,15 +16,16 @@ use hooti_core::Errors;
 use types::Principal;
 
 use registry::{
-    AssetSummary, AssetUpsertInput, BlobPut, BlobRefInfo, ChunkedCompletion, CommitOutcome,
-    CommitVersionBlobInput, DataError, EnqueueScanInput as SeamEnqueueScanInput, EnsuredBlobRef,
-    FindOrCreatePackageInput, ListVersionsOpts, ManifestHandle, ManifestRawRecord, ManifestRecord,
-    PackageHandle, PackageName, PackageRow, PackageSearchResult, PatchDecision, PatchVersionRow,
-    Publisher, RegistryData, ResolvedRepo as SeamRepo, SearchVersion, ServeBlobDirective,
-    ServeBlobRefKey, StagedBlobStat, StoreBlobStreamWithRefInput, StoreBlobWithRefInput,
-    StoredBlob, TagEntry, TagReplacement, UploadSession as SeamUploadSession, UploadSessionCreate,
-    UpsertVersionBlobInput, UpsertVersionBlobOutcome, Upstream, VersionDigest, VersionFingerprint,
-    VersionRow, VersionWriteInput,
+    AssetSummary, AssetUpsertInput, AssetWriteInput, BlobPut, BlobRefInfo, ChunkedCompletion,
+    CommitOutcome, CommitVersionBlobInput, DataError, EnqueueScanInput as SeamEnqueueScanInput,
+    EnsuredBlobRef, FindOrCreatePackageInput, ListVersionsOpts, ManifestHandle, ManifestRawRecord,
+    ManifestRecord, PackageHandle, PackageName, PackageRow, PackageSearchResult, PatchDecision,
+    PatchVersionRow, Publisher, RegistryData, ResolvedRepo as SeamRepo, ScanTag, SearchVersion,
+    ServeBlobDirective, ServeBlobRefKey, StagedBlobStat, StoreBlobStreamWithRefInput,
+    StoreBlobWithRefInput, StoredBlob, TagEntry, TagReplacement,
+    UploadSession as SeamUploadSession, UploadSessionCreate, UpsertVersionBlobInput,
+    UpsertVersionBlobOutcome, Upstream, VersionDigest, VersionFingerprint, VersionRow,
+    VersionWriteInput,
 };
 use storage::BlobStore;
 
@@ -115,6 +116,158 @@ fn publisher_of(principal: &Principal) -> (Option<uuid::Uuid>, Option<uuid::Uuid
     }
 }
 
+struct AssetDefaults<'a> {
+    role: &'a str,
+    scope: &'a str,
+    media_type: Option<&'a str>,
+    package: Option<PackageHandle>,
+    package_version_id: Option<String>,
+    scan: Option<ScanTag>,
+}
+
+fn asset_with_defaults(
+    asset: AssetWriteInput,
+    stored: &StoredBlob,
+    defaults: AssetDefaults<'_>,
+) -> AssetUpsertInput {
+    AssetUpsertInput {
+        digest: stored.digest.clone(),
+        role: if asset.role.is_empty() { defaults.role.to_owned() } else { asset.role },
+        package: defaults.package.or(asset.package),
+        package_version_id: defaults.package_version_id,
+        scope: Some(asset.scope.unwrap_or_else(|| defaults.scope.to_owned())),
+        path: asset.path,
+        media_type: asset.media_type.or_else(|| defaults.media_type.map(str::to_owned)),
+        size_bytes: Some(asset.size_bytes.unwrap_or(stored.size)),
+        metadata: asset.metadata,
+        scan: defaults.scan,
+    }
+}
+
+type DataTx = sqlx::Transaction<'static, sqlx::Postgres>;
+type PublisherIds = (Option<uuid::Uuid>, Option<uuid::Uuid>);
+
+async fn replaced_blob_ref_refund(
+    tx: &mut DataTx,
+    org_id: uuid::Uuid,
+    repository_id: uuid::Uuid,
+    input: &UpsertVersionBlobInput,
+    previous_digest: Option<&str>,
+) -> Result<i64, DataError> {
+    let Some(previous_digest) = previous_digest else { return Ok(0) };
+    let old_blob: Option<(i64,)> =
+        sqlx::query_as("SELECT size_bytes FROM blobs WHERE digest = $1 LIMIT 1")
+            .bind(previous_digest)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| internal("old blob", e))?;
+    let deleted = sqlx::query(
+        "DELETE FROM blob_refs WHERE digest = $1 AND kind = $2 AND repository_id = $3 \
+         AND scope = $4",
+    )
+    .bind(previous_digest)
+    .bind(&input.blob.kind)
+    .bind(repository_id)
+    .bind(&input.blob.scope)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| internal("old ref delete", e))?;
+    if deleted.rows_affected() == 0 {
+        return Ok(0);
+    }
+    let Some((size,)) = old_blob else { return Ok(0) };
+    let still_referenced =
+        org_already_references_digest_tx(&mut **tx, org_id, previous_digest).await?;
+    Ok(if still_referenced { 0 } else { size })
+}
+
+async fn version_requires_artifact_charge(
+    tx: &mut DataTx,
+    package_id: uuid::Uuid,
+    version: &str,
+) -> Result<bool, DataError> {
+    let existing: Option<(uuid::Uuid, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+        "SELECT id, deleted_at FROM package_versions \
+         WHERE package_id = $1 AND version = $2 FOR UPDATE",
+    )
+    .bind(package_id)
+    .bind(version)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| internal("blobver probe", e))?;
+    Ok(existing.as_ref().is_none_or(|(_, deleted_at)| deleted_at.is_some()))
+}
+
+async fn upsert_blob_version_row(
+    tx: &mut DataTx,
+    org_id: uuid::Uuid,
+    package_id: uuid::Uuid,
+    input: &UpsertVersionBlobInput,
+    publisher: PublisherIds,
+) -> Result<uuid::Uuid, DataError> {
+    let (version_id,): (uuid::Uuid,) = dyn_query_as(format!(
+        "INSERT INTO package_versions (org_id, package_id, version, metadata, size_bytes, \
+             published_by_user_id, published_by_token_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) {VERSION_CONFLICT_UPDATE_SQL} RETURNING id"
+    ))
+    .bind(org_id)
+    .bind(package_id)
+    .bind(&input.version)
+    .bind(&input.metadata)
+    .bind(input.size_bytes)
+    .bind(publisher.0)
+    .bind(publisher.1)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| internal("blobver insert", e))?;
+    Ok(version_id)
+}
+
+async fn record_blob_version_scan(
+    tx: &mut DataTx,
+    org_id: uuid::Uuid,
+    repository_id: uuid::Uuid,
+    input: &UpsertVersionBlobInput,
+    digest: &str,
+) -> Result<(), DataError> {
+    let Some(scan) = &input.scan else { return Ok(()) };
+    record_artifact_scan_outbox_tx(
+        tx,
+        org_id,
+        repository_id,
+        &SeamEnqueueScanInput {
+            digest: digest.to_owned(),
+            name: scan.name.clone(),
+            version: scan.version.clone(),
+            media_type: scan.media_type.clone(),
+        },
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+fn blob_version_asset(
+    input: &UpsertVersionBlobInput,
+    stored: &StoredBlob,
+    version_id: uuid::Uuid,
+) -> Option<AssetUpsertInput> {
+    input.blob.asset.clone().map(|asset| {
+        asset_with_defaults(
+            asset,
+            stored,
+            AssetDefaults {
+                role: &input.blob.kind,
+                scope: &input.blob.scope,
+                media_type: input.blob.media_type.as_deref(),
+                package: Some(input.package.clone()),
+                package_version_id: Some(version_id.to_string()),
+                scan: None,
+            },
+        )
+    })
+}
+
 const VERSION_CONFLICT_UPDATE_SQL: &str = "ON CONFLICT (package_id, version) DO UPDATE SET \
      metadata = EXCLUDED.metadata, size_bytes = EXCLUDED.size_bytes, \
      deleted_at = NULL, updated_at = now()";
@@ -175,6 +328,7 @@ impl DataService {
             digest,
             content_type,
             download_filename,
+            byte_range,
             extra_headers,
             blocked_response,
             not_modified_response,
@@ -197,12 +351,92 @@ impl DataService {
             digest,
             content_type,
             download_filename,
+            byte_range,
             extra_headers,
             blocked_response,
             not_modified_response: None,
         };
         build_blob_response(self.storage.as_ref(), rebuilt, "private, max-age=31536000, immutable")
             .await
+    }
+
+    async fn commit_package_version_blob(
+        &self,
+        input: &UpsertVersionBlobInput,
+        package_id: uuid::Uuid,
+        put: &BlobPut,
+        cas_key: &str,
+        previous_digest: Option<&str>,
+        publisher: PublisherIds,
+    ) -> Result<UpsertVersionBlobOutcome, DataError> {
+        let mut tx = self.db.pool().begin().await.map_err(|e| internal("blobver tx", e))?;
+        let digests = previous_digest
+            .map(str::to_owned)
+            .into_iter()
+            .chain(std::iter::once(put.digest.clone()))
+            .collect::<Vec<_>>();
+        blobs::lock_digests_tx(&mut tx, &digests).await?;
+        if self.storage.stat(cas_key).await.map_err(|e| internal("stat", e))?.is_none() {
+            return Err(Errors::blob_unknown(Some(serde_json::json!({ "digest": put.digest }))));
+        }
+
+        let quota = lock_org_quota_tx(&mut *tx, self.repo_org_id).await?;
+        let charge_artifact =
+            version_requires_artifact_charge(&mut tx, package_id, &input.version).await?;
+        if charge_artifact {
+            assert_artifact_quota_row_allows(quota, 1)?;
+        }
+        let old_refund = replaced_blob_ref_refund(
+            &mut tx,
+            self.repo_org_id,
+            self.repo_id,
+            input,
+            previous_digest,
+        )
+        .await?;
+        let charge_org =
+            !org_already_references_digest_tx(&mut *tx, self.repo_org_id, &put.digest).await?;
+        blobs::ensure_active_blob_tx(&mut tx, put, input.blob.media_type.as_deref()).await?;
+        let ref_key = ServeBlobRefKey {
+            digest: put.digest.clone(),
+            kind: input.blob.kind.clone(),
+            scope: input.blob.scope.clone(),
+        };
+        let (ref_id, ref_created) =
+            blobs::insert_blob_ref_tx(&mut tx, self.repo_id, &ref_key).await?;
+        let net_delta = i64::from(ref_created) * i64::from(charge_org) * put.size - old_refund;
+        if net_delta > 0 {
+            assert_storage_quota_row_allows(quota, net_delta)?;
+        }
+        if ref_created {
+            blobs::increment_blob_ref_count_tx(&mut tx, &put.digest).await?;
+        }
+        if net_delta != 0 {
+            adjust_storage_used_tx(&mut *tx, self.repo_org_id, net_delta).await?;
+        }
+
+        let version_id =
+            upsert_blob_version_row(&mut tx, self.repo_org_id, package_id, input, publisher)
+                .await?;
+        if charge_artifact {
+            adjust_artifacts_used_tx(&mut *tx, self.repo_org_id, 1).await?;
+        }
+        if self.scanner_enabled {
+            record_blob_version_scan(&mut tx, self.repo_org_id, self.repo_id, input, &put.digest)
+                .await?;
+        }
+        let stored = StoredBlob {
+            digest: put.digest.clone(),
+            size: put.size,
+            deduped: put.deduped,
+            ref_created,
+            blob_ref_id: ref_id.to_string(),
+        };
+        if let Some(asset) = blob_version_asset(input, &stored, version_id) {
+            upsert_asset_tx(&mut tx, self.repo_org_id, self.repo_id, &asset).await?;
+        }
+        tx.commit().await.map_err(|e| internal("blobver commit", e))?;
+        Ok(UpsertVersionBlobOutcome { stored, version_id: version_id.to_string() })
     }
 }
 
@@ -707,139 +941,29 @@ impl RegistryData for DataService {
             size: put_result.size as i64,
             deduped: put_result.deduped,
         };
-
-        let outcome: Result<UpsertVersionBlobOutcome, DataError> = async {
-            let mut tx = self.db.pool().begin().await.map_err(|e| internal("blobver tx", e))?;
-            let digests: Vec<String> =
-                previous_digest_input.iter().cloned().chain(std::iter::once(put.digest.clone())).collect();
-            blobs::lock_digests_tx(&mut tx, &digests).await?;
-
-            let stat = self.storage.stat(&cas_key).await.map_err(|e| internal("stat", e))?;
-            if stat.is_none() {
-                return Err(Errors::blob_unknown(Some(serde_json::json!({ "digest": put.digest }))));
-            }
-            let quota = lock_org_quota_tx(&mut *tx, self.repo_org_id).await?;
-            let existing: Option<(uuid::Uuid, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
-                "SELECT id, deleted_at FROM package_versions WHERE package_id = $1 AND version = $2 FOR UPDATE",
+        let outcome = self
+            .commit_package_version_blob(
+                &input,
+                pid,
+                &put,
+                &cas_key,
+                previous_digest_input.as_deref(),
+                publisher,
             )
-            .bind(pid)
-            .bind(&input.version)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| internal("blobver probe", e))?;
-            let charge_artifact = existing.as_ref().is_none_or(|(_, d)| d.is_some());
-            if charge_artifact {
-                assert_artifact_quota_row_allows(quota, 1)?;
-            }
-
-            // Refund the replaced ref's org charge when nothing else holds it.
-            let mut old_refund_bytes: i64 = 0;
-            if let Some(previous) = &previous_digest_input {
-                let old_blob: Option<(i64,)> =
-                    sqlx::query_as("SELECT size_bytes FROM blobs WHERE digest = $1 LIMIT 1")
-                        .bind(previous)
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .map_err(|e| internal("old blob", e))?;
-                let old_deleted: Vec<(uuid::Uuid,)> = sqlx::query_as(
-                    "DELETE FROM blob_refs WHERE digest = $1 AND kind = $2 AND repository_id = $3 \
-                     AND scope = $4 RETURNING id",
-                )
-                .bind(previous)
-                .bind(&input.blob.kind)
-                .bind(self.repo_id)
-                .bind(&input.blob.scope)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| internal("old ref delete", e))?;
-                if let (Some((size,)), false) = (old_blob, old_deleted.is_empty())
-                    && !org_already_references_digest_tx(&mut *tx, self.repo_org_id, previous).await? {
-                        old_refund_bytes = size;
-                    }
-            }
-
-            let charge_org =
-                !org_already_references_digest_tx(&mut *tx, self.repo_org_id, &put.digest).await?;
-
-            blobs::ensure_active_blob_tx(&mut tx, &put, input.blob.media_type.as_deref()).await?;
-            let (ref_id, ref_created) = blobs::insert_blob_ref_tx(
-                &mut tx,
-                self.repo_id,
-                &ServeBlobRefKey { digest: put.digest.clone(), kind: input.blob.kind.clone(), scope: input.blob.scope.clone() },
-            )
-            .await?;
-
-            let net_delta = (i64::from(ref_created) * i64::from(charge_org) * put.size) - old_refund_bytes;
-            if net_delta > 0 {
-                assert_storage_quota_row_allows(quota, net_delta)?;
-            }
-            if ref_created {
-                blobs::increment_blob_ref_count_tx(&mut tx, &put.digest).await?;
-            }
-            if net_delta != 0 {
-                adjust_storage_used_tx(&mut *tx, self.repo_org_id, net_delta).await?;
-            }
-
-            let (version_id,): (uuid::Uuid,) = dyn_query_as(format!(
-                "INSERT INTO package_versions (org_id, package_id, version, metadata, size_bytes, \
-                     published_by_user_id, published_by_token_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) {VERSION_CONFLICT_UPDATE_SQL} RETURNING id"
-            ))
-            .bind(self.repo_org_id)
-            .bind(pid)
-            .bind(&input.version)
-            .bind(&input.metadata)
-            .bind(input.size_bytes)
-            .bind(publisher.0)
-            .bind(publisher.1)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| internal("blobver insert", e))?;
-            if charge_artifact {
-                adjust_artifacts_used_tx(&mut *tx, self.repo_org_id, 1).await?;
-            }
-            if let Some(scan) = &input.scan
-                && self.scanner_enabled {
-                    record_artifact_scan_outbox_tx(
-                        &mut tx,
-                        self.repo_org_id,
-                        self.repo_id,
-                        &SeamEnqueueScanInput {
-                            digest: put.digest.clone(),
-                            name: scan.name.clone(),
-                            version: scan.version.clone(),
-                            media_type: scan.media_type.clone(),
-                        },
-                        None,
-                    )
-                    .await?;
-                }
-
-            let stored = StoredBlob {
-                digest: put.digest.clone(),
-                size: put.size,
-                deduped: put.deduped,
-                ref_created,
-                blob_ref_id: ref_id.to_string(),
-            };
-            tx.commit().await.map_err(|e| internal("blobver commit", e))?;
-
-            // Post-commit CAS cleanup of the replaced digest.
-            if let Some(previous) = previous_digest_input {
-                blobs::delete_unreferenced_cas_blob(
-                    &self.db,
-                    self.storage.as_ref(),
-                    &previous,
-                    self.gc_grace_seconds,
-                )
-                .await;
-            }
-            Ok(UpsertVersionBlobOutcome { stored, version_id: version_id.to_string() })
-        }
-        .await;
-
+            .await;
         match outcome {
-            ok @ Ok(_) => ok,
+            Ok(outcome) => {
+                if let Some(previous) = previous_digest_input {
+                    blobs::delete_unreferenced_cas_blob(
+                        &self.db,
+                        self.storage.as_ref(),
+                        &previous,
+                        self.gc_grace_seconds,
+                    )
+                    .await;
+                }
+                Ok(outcome)
+            }
             Err(err) => {
                 blobs::discard_uncommitted_blob_put(&self.db, self.storage.as_ref(), Some(&put))
                     .await
@@ -897,6 +1021,21 @@ impl RegistryData for DataService {
 
         assert_artifact_quota_row_allows(quota, 1)?;
         adjust_artifacts_used_tx(&mut *tx, self.repo_org_id, 1).await?;
+        if let Some(asset) = input.asset {
+            let asset = asset_with_defaults(
+                asset,
+                &input.stored,
+                AssetDefaults {
+                    role: &input.kind,
+                    scope: &input.scope,
+                    media_type: input.scan.media_type.as_deref(),
+                    package: Some(input.package),
+                    package_version_id: Some(vid.to_string()),
+                    scan: None,
+                },
+            );
+            upsert_asset_tx(&mut tx, self.repo_org_id, self.repo_id, &asset).await?;
+        }
         if self.scanner_enabled {
             record_artifact_scan_outbox_tx(
                 &mut tx,
@@ -920,11 +1059,11 @@ impl RegistryData for DataService {
         &self,
         package: &PackageHandle,
         version: &str,
-        compute: Box<dyn FnOnce(Option<&PatchVersionRow>) -> PatchDecision + Send>,
+        compute: Box<dyn for<'a> FnOnce(Option<&'a PatchVersionRow>) -> PatchDecision + Send>,
     ) -> Result<serde_json::Value, DataError> {
         let pid = self.pkg_row(package)?;
         let mut tx = self.db.pool().begin().await.map_err(|e| internal("patch tx", e))?;
-        let row: Option<(String, serde_json::Value, Option<chrono::DateTime<chrono::Utc>>)> =
+        let row: Option<(uuid::Uuid, serde_json::Value, Option<chrono::DateTime<chrono::Utc>>)> =
             sqlx::query_as(
                 "SELECT id, metadata, deleted_at FROM package_versions \
              WHERE package_id = $1 AND version = $2 FOR UPDATE LIMIT 1",
@@ -934,20 +1073,13 @@ impl RegistryData for DataService {
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| internal("patch load", e))?;
-        // Compute under lock. The seam's callback type is not higher-ranked,
-        // so the locked view is leaked for the call (one small allocation per
-        // patch — patches are rare conditional writes) and the borrow can
-        // never cross an await.
-        let decision = {
-            let locked: Option<PatchVersionRow> =
-                row.as_ref().map(|(id, metadata, deleted_at)| PatchVersionRow {
-                    id: id.clone(),
-                    metadata: metadata.clone(),
-                    deleted_at: *deleted_at,
-                });
-            let leaked: Option<&'static PatchVersionRow> = locked.map(|r| &*Box::leak(Box::new(r)));
-            compute(leaked)
-        };
+        let locked: Option<PatchVersionRow> =
+            row.as_ref().map(|(id, metadata, deleted_at)| PatchVersionRow {
+                id: id.to_string(),
+                metadata: metadata.clone(),
+                deleted_at: *deleted_at,
+            });
+        let decision = compute(locked.as_ref());
         if let Some(update) = &decision.update
             && let Some(r) = &row
         {
@@ -955,7 +1087,7 @@ impl RegistryData for DataService {
                 "UPDATE package_versions SET metadata = $2, \
                      size_bytes = COALESCE($3, size_bytes), updated_at = now() WHERE id = $1",
             )
-            .bind(uuid_or(&r.0)?)
+            .bind(r.0)
             .bind(&update.metadata)
             .bind(update.size_bytes)
             .execute(&mut *tx)
@@ -1218,7 +1350,8 @@ impl RegistryData for DataService {
         &self,
         input: StoreBlobWithRefInput,
     ) -> Result<StoredBlob, DataError> {
-        blobs::store_blob_with_ref(
+        let asset = input.asset.clone();
+        let stored = blobs::store_blob_with_ref(
             &self.db,
             self.storage.as_ref(),
             self.repo_org_id,
@@ -1228,14 +1361,31 @@ impl RegistryData for DataService {
             &input.kind,
             &input.scope,
         )
-        .await
+        .await?;
+        if let Some(asset) = asset {
+            let asset = asset_with_defaults(
+                asset,
+                &stored,
+                AssetDefaults {
+                    role: &input.kind,
+                    scope: &input.scope,
+                    media_type: input.media_type.as_deref(),
+                    package: None,
+                    package_version_id: None,
+                    scan: None,
+                },
+            );
+            upsert_asset_impl(&self.db, self.repo_org_id, self.repo_id, &asset).await?;
+        }
+        Ok(stored)
     }
 
     async fn store_blob_stream_with_ref(
         &self,
         input: StoreBlobStreamWithRefInput,
     ) -> Result<StoredBlob, DataError> {
-        blobs::store_blob_stream_with_ref(
+        let asset = input.asset.clone();
+        let stored = blobs::store_blob_stream_with_ref(
             &self.db,
             self.storage.as_ref(),
             self.repo_org_id,
@@ -1246,7 +1396,23 @@ impl RegistryData for DataService {
             &input.kind,
             &input.scope,
         )
-        .await
+        .await?;
+        if let Some(asset) = asset {
+            let asset = asset_with_defaults(
+                asset,
+                &stored,
+                AssetDefaults {
+                    role: &input.kind,
+                    scope: &input.scope,
+                    media_type: input.media_type.as_deref(),
+                    package: None,
+                    package_version_id: None,
+                    scan: None,
+                },
+            );
+            upsert_asset_impl(&self.db, self.repo_org_id, self.repo_id, &asset).await?;
+        }
+        Ok(stored)
     }
 
     async fn ensure_blob_ref(&self, key: &ServeBlobRefKey) -> Result<EnsuredBlobRef, DataError> {

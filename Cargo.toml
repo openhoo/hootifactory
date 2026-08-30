@@ -7,7 +7,7 @@ exclude = ["wave1", ".omp-review"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-license-file = "LICENSE"
+publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -44,8 +44,8 @@ sqlx = { version = "0.9", default-features = false, features = [
   "runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate",
   "derive", "macros",
 ] }
-aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
-aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
 aws-smithy-types = { version = "1", default-features = false, features = ["http-body-1-x"] }
 # crypto / auth
 sha1 = "0.10"
@@ -58,6 +58,8 @@ base64 = "0.22"
 hex = "0.4"
 jsonwebtoken = "10"
 openidconnect = "4"
+aws-lc-rs = "1"
+pem = "3"
 # net client
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "gzip", "json"] }
 hyper-rustls = { version = "0.28", default-features = false, features = ["ring", "native-tokio", "http1", "tls12"] }
@@ -80,7 +82,6 @@ anyhow = "1"
 itertools = "0.14"
 tempfile = "3"
 flate2 = "1"
-quick-xml = "0.37"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
@@ -103,6 +104,7 @@ registries = { path = "crates/registries" }
 registry-platform = { path = "crates/registry-platform" }
 contracts = { path = "crates/contracts" }
 api = { path = "crates/api" }
+web = { path = "crates/web" }
 
 [profile.release]
 lto = "thin"

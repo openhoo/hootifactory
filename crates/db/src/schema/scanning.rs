@@ -45,7 +45,7 @@ row! {
         next_attempt_at: DateTime<Utc>,
         locked_at: Option<DateTime<Utc>>,
         last_error: Option<String>,
-        #[sqlx(json)]
+        #[sqlx(json(nullable))]
         telemetry: Option<TelemetryContextCarrier>,
         created_at: DateTime<Utc>,
         updated_at: DateTime<Utc>,

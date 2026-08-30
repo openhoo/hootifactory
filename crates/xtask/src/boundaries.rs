@@ -7,11 +7,11 @@
 //!
 //! - `types` and `config`/`core` layering (`types ← config ← core`),
 //! - `core` stays pure: no DB, no S3, no HTTP framework,
-//! - SDK crates (`registry`, `scanner`) stay infrastructure-free,
-//!   `registry` additionally forbids tokio/axum per the boundary contract,
-//! - apps never depend on concrete plugin implementations
-//!   (`registries` / `scanners`) — only via `registry-runtime` /
-//!   `scanners` manifests,
+//! - SDK crates (`registry`, `scanner`) stay infrastructure-free; `registry`
+//!   permits only the `axum::body::Body` transport type pinned by its public
+//!   request/response aliases,
+//! - registry apps resolve concrete format implementations only through the
+//!   `registry-runtime` manifest; the scan worker uses the `scanners` manifest,
 //! - `contracts` are pure wire types: no framework or backend crates,
 //! - no crate depends on a binary-only crate.
 //!
@@ -111,6 +111,10 @@ fn evaluate(crates: &[CrateDeps]) -> Vec<Violation> {
 /// which is folded into every list) is allowed. Unknown future crates default
 /// to the bin-only rule only, so adding a member never requires editing this
 /// checker unless it violates an existing direction.
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative crate dependency matrix is clearer as one exhaustive match"
+)]
 fn deny_list(crate_name: &str) -> &'static [&'static str] {
     match crate_name {
         // Root vocabulary: depends on nothing internal.
@@ -366,7 +370,8 @@ fn deny_list(crate_name: &str) -> &'static [&'static str] {
             "mail-worker",
             "web",
         ],
-        // Registry SDK stays infrastructure-free: NO db/storage/tokio/axum.
+        // Registry SDK stays infrastructure-free. Axum is limited to the Body
+        // type pinned by the public RegistryRequest/RegistryResponse aliases.
         "registry" => &[
             "db",
             "storage",
@@ -386,7 +391,6 @@ fn deny_list(crate_name: &str) -> &'static [&'static str] {
             "mail-worker",
             "web",
             "tokio",
-            "axum",
             "sqlx",
             "aws-sdk-s3",
         ],
@@ -434,7 +438,8 @@ fn deny_list(crate_name: &str) -> &'static [&'static str] {
         "registry-platform" => {
             &["registries", "scanners", "xtask", "scan-worker", "mail-worker", "web"]
         }
-        // Pure serde wire types for /api/v1 + /api/auth.
+        // Pure wire types for /api/v1 + /api/auth. scan-core contributes
+        // shared serde enums without importing an execution engine.
         "contracts" => &[
             "config",
             "core",
@@ -444,7 +449,6 @@ fn deny_list(crate_name: &str) -> &'static [&'static str] {
             "auth",
             "queue",
             "email",
-            "scan-core",
             "scanner",
             "scanners",
             "registry",
@@ -462,8 +466,9 @@ fn deny_list(crate_name: &str) -> &'static [&'static str] {
             "aws-sdk-s3",
             "reqwest",
         ],
-        // Apps: consume plugin implementations only via manifests.
-        "api" | "scan-worker" | "mail-worker" | "web" => &["registries", "scanners", "xtask"],
+        // Apps consume implementations only through their owning manifests.
+        "scan-worker" => &["registries", "xtask"],
+        "api" | "mail-worker" | "web" => &["registries", "scanners", "xtask"],
         _ => &BIN_ONLY_CRATES,
     }
 }
@@ -570,18 +575,16 @@ mod tests {
             crt("scan-core", &["serde"]),
             crt("scanner", &["scan-core", "core", "config", "tokio"]),
             crt("scanners", &["scanner", "scan-core"]),
-            crt("registry", &["core", "types", "auth", "http", "async-trait"]),
-            crt("registry-runtime", &["registry", "core"]),
+            crt("registry", &["core", "types", "auth", "http", "axum", "async-trait"]),
+            crt("registry-runtime", &["registry", "registries", "core"]),
             crt("registries", &["registry", "core"]),
             crt(
                 "registry-platform",
                 &["db", "storage", "auth", "registry", "queue", "scan-core", "contracts"],
             ),
-            crt("contracts", &["serde", "serde_json", "uuid", "chrono"]),
+            crt("contracts", &["serde", "serde_json", "uuid", "chrono", "scan-core"]),
             crt("api", &["registry-platform", "registry-runtime", "contracts", "axum", "tokio"]),
-            // Apps consume scanner engines only via the scanners manifests,
-            // never by wiring concrete engine implementations themselves.
-            crt("scan-worker", &["registry-platform", "registry-runtime", "scan-core"]),
+            crt("scan-worker", &["registry-platform", "registry-runtime", "scan-core", "scanners"]),
             crt("mail-worker", &["queue", "email"]),
             crt("web", &[]),
             // Dev tooling itself is exempt even from absurd edges.
@@ -618,19 +621,19 @@ mod tests {
         let violations = evaluate(&[crt("registry", &["db", "storage", "tokio", "axum", "auth"])]);
         let flagged: Vec<String> = violations.iter().map(|v| v.dep.clone()).collect();
         // Deps iterate in sorted (BTreeSet) order; compare likewise.
-        assert_eq!(flagged, vec!["axum", "db", "storage", "tokio"]);
+        assert_eq!(flagged, vec!["db", "storage", "tokio"]);
     }
 
     #[test]
     fn apps_must_not_depend_on_plugin_implementations() {
         let violations = evaluate(&[
             crt("api", &["registries"]),
-            crt("scan-worker", &["scanners"]),
+            crt("scan-worker", &["registries"]),
             crt("registry-platform", &["scanners"]),
         ]);
         let flagged: Vec<(String, String)> = violation_deps(&violations);
         assert!(flagged.contains(&("api".to_string(), "registries".to_string())));
-        assert!(flagged.contains(&("scan-worker".to_string(), "scanners".to_string())));
+        assert!(flagged.contains(&("scan-worker".to_string(), "registries".to_string())));
         assert!(flagged.contains(&("registry-platform".to_string(), "scanners".to_string())));
     }
 

@@ -1,0 +1,201 @@
+{% extends "app_shell.html" %}
+{% block title %}Access — Hootifactory{% endblock %}
+{% block page %}
+<div class="page-head">
+  <div class="page-title">
+    <h1>Access</h1>
+    <p>Users, organization membership and permission groups.</p>
+  </div>
+</div>
+
+{% if let Some(tp) = temp_password %}
+<div class="banner banner-notice secret-banner" data-testid="temp-password">
+  <div class="label">Temporary password — copy this now, it won't be shown again.</div>
+  <code>{{ tp }}</code>
+</div>
+{% endif %}
+{% if let Some(err) = error %}
+<div class="banner banner-error">{{ err }}</div>
+{% endif %}
+
+{% if can_read_users %}
+<div class="card">
+  <h3 class="card-title">Users</h3>
+  {% if can_create_users %}
+  <form method="post" action="/access/users/create" class="form-row">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+    <label class="field" style="width:160px;"><span>Username</span><input class="input" name="username" value="{{ new_username }}"></label>
+    <label class="field" style="width:200px;"><span>Email</span><input class="input" name="email" value="{{ new_email }}"></label>
+    <label class="field" style="width:170px;"><span>Display name</span><input class="input" name="display_name" value="{{ new_display_name }}"></label>
+    <label class="field" style="width:150px;"><span>Password</span>
+      <select class="input" name="password_mode">
+        <option value="none">None</option>
+        <option value="temporary">Temporary</option>
+      </select>
+    </label>
+    <button type="submit" class="btn btn-primary btn-sm">Create</button>
+  </form>
+  {% endif %}
+  <table class="table">
+    <thead><tr><th>User</th><th>Email</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+      {% for u in users %}
+      <tr>
+        <td style="font-weight:550;">{{ u.label }}</td>
+        <td class="muted">{{ u.email }}</td>
+        <td>{% if u.is_active %}<span class="pill pill-success">active</span>{% else %}<span class="pill pill-danger">inactive</span>{% endif %}</td>
+        <td><div class="row-actions">
+          {% if can_reset_passwords %}
+          <form method="post" action="/access/users/password" class="inline-form">
+            <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+            <input type="hidden" name="user_id" value="{{ u.id }}">
+            <button type="submit" class="btn btn-sm">Reset</button>
+          </form>
+          {% endif %}
+          {% if can_deactivate_users %}
+          <form method="post" action="/access/users/active" class="inline-form">
+            <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+            <input type="hidden" name="user_id" value="{{ u.id }}">
+            <input type="hidden" name="active" value="{% if u.is_active %}false{% else %}true{% endif %}">
+            <button type="submit" class="btn btn-sm">{% if u.is_active %}Deactivate{% else %}Activate{% endif %}</button>
+          </form>
+          {% endif %}
+        </div></td>
+      </tr>
+      {% endfor %}
+      {% if users.is_empty() %}<tr><td colspan="4"><div class="empty"><strong>No users found</strong>Create a user above.</div></td></tr>{% endif %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if can_read_members %}
+<div class="card">
+  <h3 class="card-title">Organization members</h3>
+  {% if can_manage_members %}
+  <form method="post" action="/access/members/add" class="form-row">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+    <label class="field" style="flex:1;min-width:240px;"><span>User ID (uuid)</span>
+      <input class="input mono" name="user_id" placeholder="00000000-0000-0000-0000-000000000000">
+    </label>
+    <button type="submit" class="btn btn-primary btn-sm">Add member</button>
+  </form>
+  {% endif %}
+  <table class="table">
+    <thead><tr><th>User</th><th>Email</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+      {% for u in members %}
+      <tr>
+        <td style="font-weight:550;">{{ u.label }}</td>
+        <td class="muted">{{ u.email }}</td>
+        <td>{% if u.is_active %}<span class="pill pill-success">active</span>{% else %}<span class="pill pill-danger">inactive</span>{% endif %}</td>
+        <td>
+          {% if can_manage_members %}
+          <form method="post" action="/access/members/remove" class="inline-form">
+            <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+            <input type="hidden" name="user_id" value="{{ u.id }}">
+            <button type="submit" class="btn btn-sm btn-danger">Remove</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      {% if members.is_empty() %}<tr><td colspan="4"><div class="empty"><strong>No members listed</strong>Add members by user id above.</div></td></tr>{% endif %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if can_read_groups %}
+<div class="card">
+  <h3 class="card-title">Groups</h3>
+  {% if can_create_groups %}
+  <form method="post" action="/access/groups/create" class="form-row">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+    <label class="field" style="width:180px;"><span>Slug</span><input class="input" name="slug" placeholder="release-managers"></label>
+    <label class="field" style="width:220px;"><span>Display name</span><input class="input" name="display_name"></label>
+    <button type="submit" class="btn btn-primary btn-sm">Create group</button>
+  </form>
+  {% endif %}
+  <table class="table">
+    <thead><tr><th>Group</th><th>Slug</th><th></th></tr></thead>
+    <tbody>
+      {% for grp in groups %}
+      <tr>
+        <td><a href="/access?group={{ grp.id }}" style="{% if grp.selected %}color:var(--primary);font-weight:600;{% endif %}">{{ grp.display_name }}</a></td>
+        <td class="mono muted small">{{ grp.slug }}</td>
+        <td>
+          <div class="row-actions">
+            {% if can_manage_group_permissions && !grp.selected %}
+            <a class="btn btn-sm" href="/access?group={{ grp.id }}">Manage</a>
+            {% endif %}
+            {% if can_create_groups %}
+            <form method="post" action="/access/groups/delete" class="inline-form">
+              <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+              <input type="hidden" name="group_id" value="{{ grp.id }}">
+              <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+            </form>
+            {% endif %}
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+      {% if groups.is_empty() %}<tr><td colspan="3"><div class="empty"><strong>No groups yet</strong>Create a group to bundle permissions.</div></td></tr>{% endif %}
+    </tbody>
+  </table>
+
+  {% if let Some(grp) = group %}
+  <div class="section-gap">
+    <h3 class="card-title">Members of {{ grp.display_name }}</h3>
+    {% if can_manage_group_members %}
+    <form method="post" action="/access/groups/members/add" class="form-row">
+      <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+      <input type="hidden" name="group_id" value="{{ grp.id }}">
+      <label class="field" style="flex:1;min-width:240px;"><span>User ID (uuid)</span>
+        <input class="input mono" name="user_id">
+      </label>
+      <button type="submit" class="btn btn-primary btn-sm">Add member</button>
+    </form>
+    {% endif %}
+    <ul class="list-plain mt">
+      {% for m in grp.members %}
+      <li>
+        <span>{{ m.label }} <span class="muted small">{{ m.email }}</span></span>
+        {% if can_manage_group_members %}
+        <form method="post" action="/access/groups/members/remove" class="inline-form">
+          <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+          <input type="hidden" name="group_id" value="{{ grp.id }}">
+          <input type="hidden" name="user_id" value="{{ m.id }}">
+          <button type="submit" class="btn btn-sm btn-danger">Remove</button>
+        </form>
+        {% endif %}
+      </li>
+      {% endfor %}
+      {% if grp.members.is_empty() %}<li class="muted small">No members in this group.</li>{% endif %}
+    </ul>
+  </div>
+
+  {% if can_manage_group_permissions %}
+  <div class="section-gap">
+    <h3 class="card-title">Permissions — replace-all on save</h3>
+    <p class="muted small">Saving replaces the entire grant set: rows with an empty permission are removed, everything below is written.</p>
+    <form method="post" action="/access/groups/permissions">
+      <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+      <input type="hidden" name="group_id" value="{{ grp.id }}">
+      {% for g in grp.grants %}
+      {% include "partials/grant_editor.html" %}
+      {% endfor %}
+      {% for g in grp.blank_rows %}
+      {% include "partials/grant_editor.html" %}
+      {% endfor %}
+      <div class="mt">
+        <button type="submit" class="btn btn-primary">Save permissions</button>
+        <a class="btn" href="/access">Cancel</a>
+      </div>
+    </form>
+  </div>
+  {% endif %}
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

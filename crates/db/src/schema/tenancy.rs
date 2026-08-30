@@ -48,7 +48,7 @@ row! {
         password_hash: Option<String>,
         is_system: bool,
         is_active: bool,
-        #[sqlx(json)]
+        #[sqlx(json(nullable))]
         external_idp: Option<UserExternalIdp>,
         created_at: DateTime<Utc>,
         updated_at: DateTime<Utc>,

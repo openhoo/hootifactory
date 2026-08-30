@@ -20,6 +20,73 @@ fn redirect(location: &str) -> Response {
     response
 }
 
+fn audit_oidc_failure(state: &AppState, error: &dyn std::fmt::Display) {
+    tracing::warn!(error = %error, "OIDC login failed");
+    audit::audit(
+        state,
+        None,
+        None,
+        AuditEntry {
+            action: "auth.oidc_login".to_owned(),
+            result: Some(audit::AUDIT_FAILURE),
+            detail: Some(json!({ "error": error.to_string() })),
+            ..AuditEntry::default()
+        },
+    );
+}
+
+async fn finish_oidc_login(
+    state: &AppState,
+    expected: &auth::oidc::SignedOidcState,
+    claims: &auth::oidc::OidcCallbackClaims,
+) -> Response {
+    let user = match auth::oidc::sync_oidc_user(
+        &state.db,
+        claims,
+        &auth::oidc::SyncOidcUserOptions::default(),
+    )
+    .await
+    {
+        Ok(user) => user,
+        Err(err) => {
+            audit_oidc_failure(state, &err);
+            return redirect(&auth_helpers::login_redirect("sso_failed"));
+        }
+    };
+    let return_to = chrono::DateTime::from_timestamp_millis(expected.expires_at)
+        .map(|_| expected.return_to.as_str())
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/");
+    let mut response = redirect(return_to);
+    if let Err(err) =
+        auth_helpers::create_request_session(state, &mut response, user.id, None, None).await
+    {
+        tracing::warn!(error = %err, "session creation after OIDC login failed");
+        return redirect(&auth_helpers::login_redirect("sso_failed"));
+    }
+    tracing::info!(user_id = %user.id, issuer = %claims.issuer, "OIDC login succeeded");
+    audit::audit(
+        state,
+        None,
+        None,
+        AuditEntry {
+            action: "auth.oidc_login".to_owned(),
+            result: Some(audit::AUDIT_SUCCESS),
+            resource_type: Some("user".to_owned()),
+            resource_id: Some(user.id.to_string()),
+            detail: Some(json!({
+                "issuer": claims.issuer,
+                "subject": claims.subject,
+                "groups": claims.groups,
+            })),
+            ..AuditEntry::default()
+        },
+    );
+    response
+}
+
 /// GET /api/auth/oidc/start — build the PKCE authorization request, sign the
 /// state into the cookie, redirect to the IdP.
 pub async fn start(
@@ -78,93 +145,20 @@ pub async fn callback(
         return Ok(redirect(&auth_helpers::login_redirect("sso_state")));
     };
 
-    let claims_result = auth::oidc::resolve_oidc_callback_claims(
+    let claims = match auth::oidc::resolve_oidc_callback_claims(
         &config,
         &auth_helpers::browser_facing_url(&state, &uri),
         &expected,
     )
-    .await;
-
-    let claims = match claims_result {
+    .await
+    {
         Ok(claims) => claims,
         Err(err) => {
-            tracing::warn!(error = %err, "OIDC login failed");
-            audit::audit(
-                &state,
-                None,
-                None,
-                AuditEntry {
-                    action: "auth.oidc_login".to_owned(),
-                    result: Some(audit::AUDIT_FAILURE),
-                    detail: Some(json!({ "error": err.to_string() })),
-                    ..AuditEntry::default()
-                },
-            );
+            audit_oidc_failure(&state, &err);
             return Ok(redirect(&auth_helpers::login_redirect("sso_failed")));
         }
     };
-
-    match auth::oidc::sync_oidc_user(
-        &state.db,
-        &claims,
-        &auth::oidc::SyncOidcUserOptions::default(),
-    )
-    .await
-    {
-        Ok(user) => {
-            let mut response = redirect(
-                chrono::DateTime::from_timestamp_millis(expected.expires_at)
-                    .map(|_| expected.return_to.as_str())
-                    .unwrap_or("/")
-                    .split('?')
-                    .next()
-                    .unwrap_or("/"),
-            );
-            if let Err(err) =
-                auth_helpers::create_request_session(&state, &mut response, user.id, None, None)
-                    .await
-            {
-                tracing::warn!(error = %err, "session creation after OIDC login failed");
-                return Ok(redirect(&auth_helpers::login_redirect("sso_failed")));
-            }
-            tracing::info!(user_id = %user.id, issuer = %claims.issuer, "OIDC login succeeded");
-            audit::audit(
-                &state,
-                None,
-                None,
-                AuditEntry {
-                    action: "auth.oidc_login".to_owned(),
-                    result: Some(audit::AUDIT_SUCCESS),
-                    resource_type: Some("user".to_owned()),
-                    resource_id: Some(user.id.to_string()),
-                    detail: Some(json!({
-                        "issuer": claims.issuer,
-                        "subject": claims.subject,
-                        "groups": claims.groups,
-                    })),
-                    ..AuditEntry::default()
-                },
-            );
-            Ok(response)
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "OIDC user sync failed");
-            audit::audit(
-                &state,
-                None,
-                None,
-                AuditEntry {
-                    action: "auth.oidc_login".to_owned(),
-                    result: Some(audit::AUDIT_FAILURE),
-                    detail: Some(json!({ "error": err.to_string() })),
-                    ..AuditEntry::default()
-                },
-            );
-            // Email-link-required confirmation flow lands with the web phase;
-            // until then the failure redirects like any other SSO error.
-            Ok(redirect(&auth_helpers::login_redirect("sso_failed")))
-        }
-    }
+    Ok(finish_oidc_login(&state, &expected, &claims).await)
 }
 
 // Principal import retained for the session-echo parity of /me consumers.

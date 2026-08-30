@@ -61,7 +61,7 @@ static NPM_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static DIST_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| crate::static_regex(r"^[A-Za-z][A-Za-z0-9._~-]*$"));
-static V_NUM_RE: LazyLock<Regex> = LazyLock::new(|| crate::static_regex(r"^v\d"));
+static V_NUM_RE: LazyLock<Regex> = LazyLock::new(|| crate::static_regex(r"(?i)^v\d"));
 
 /// Last `/`-separated segment (`basename`).
 pub fn basename(name: &str) -> &str {
@@ -1540,6 +1540,10 @@ impl AsyncVersionLookup for PublishLookup<'_> {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear multi-tarball transaction keeps rollback ordering auditable"
+)]
 async fn publish_tarballs(
     name: &str,
     versions: Vec<PublishVersion>,
@@ -1804,6 +1808,10 @@ const NPM_PROXY_PACKUMENT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// `handleNpmProxyIngest`: mirror an upstream packument (all versions) into
 /// this proxy repo. `true` on success.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear mirror transaction keeps fetch and persistence ordering auditable"
+)]
 pub async fn handle_npm_proxy_ingest(
     pkg_name: &str,
     upstream_base: &str,
@@ -1978,6 +1986,7 @@ pub async fn handle_npm_proxy_ingest(
                     kind: "npm_tarball".to_string(),
                     scope: blob_scope_for(pkg_name, version),
                     previous_digest,
+                    asset: None,
                 },
             })
             .await;
@@ -2436,18 +2445,14 @@ impl NpmAdapter {
         let pkg = self.require_package(ctx, &name).await?;
         let handle = PackageHandle::from(&pkg);
         let tag = parse_npm_dist_tag(tag)?;
-        if tag == "latest" {
-            return Err(RegistryError::new(
-                StatusCode::FORBIDDEN,
-                RegistryErrorCode::Denied,
-                "cannot delete the 'latest' dist-tag",
-            ));
-        }
         let tags = ctx.data.list_live_tags(&handle).await?;
         if !tags.iter().any(|entry| entry.tag == tag) {
             return Err(Errors::not_found(None));
         }
         ctx.data.delete_tag(&handle, &tag).await?;
+        if tag == "latest" {
+            ctx.data.update_latest_version(&handle, None).await?;
+        }
         Ok(json_status_response(StatusCode::OK, &json!({ "ok": true })))
     }
 

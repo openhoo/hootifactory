@@ -1,0 +1,6 @@
+<tr>
+  <td><a href="/repositories/{{ r.id }}" style="font-weight:550;color:var(--primary);">{{ r.name }}</a></td>
+  <td><span class="pill">{{ r.module_id }}</span></td>
+  <td class="muted">{{ r.kind }}</td>
+  <td><span class="pill {% if r.visibility == "public" %}pill-success{% endif %}">{{ r.visibility }}</span></td>
+</tr>

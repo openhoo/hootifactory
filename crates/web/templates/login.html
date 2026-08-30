@@ -1,0 +1,27 @@
+{% extends "auth_shell.html" %}
+{% block auth_card %}
+<div class="card" style="width:340px;">
+  <h2 style="margin:0 0 16px;font-size:15px;">{{ auth.heading }}</h2>
+  <form method="post" action="/login">
+    <input type="hidden" name="_csrf" value="{{ auth.csrf_token }}">
+    <input type="hidden" name="returnTo" value="{{ auth.return_to }}">
+    <label class="field"><span>Username</span>
+      <input class="input" name="username" autocomplete="username" value="{{ username_value }}" required>
+    </label>
+    <label class="field"><span>Password</span>
+      <input class="input" type="password" name="password" autocomplete="current-password" required>
+    </label>
+    {% if let Some(n) = auth.notice %}<p class="muted small">{{ n }}</p>{% endif %}
+    {% if let Some(e) = auth.error %}<p class="banner banner-error">{{ e }}</p>{% endif %}
+    <button type="submit" class="btn btn-primary" style="width:100%;">{{ auth.submit_label }}</button>
+  </form>
+  {% if auth.oidc_enabled %}
+  <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
+  <a class="btn" style="width:100%;justify-content:center;" href="/api/auth/oidc/start?returnTo=%2F">{{ auth.oidc_name }}</a>
+  {% endif %}
+</div>
+<a href="/forgot-password" class="muted small">Forgot password?</a>
+{% if auth.registration_allowed %}
+<a href="/register" class="muted small">Need an account? Register</a>
+{% endif %}
+{% endblock %}

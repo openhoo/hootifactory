@@ -3,7 +3,7 @@ name = "xtask"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true
@@ -17,3 +17,17 @@ regex.workspace = true
 # Dev-tooling only: TOML parsing for the workspace boundaries checker. Kept
 # local to xtask (not in [workspace.dependencies]) — no other member needs it.
 toml = "0.9"
+# Allowed exception to keeping xtask dependency-free (docs/ARCHITECTURE-RUST.md
+# §2 lists `seed` as part of xtask's dev-tooling surface): the `seed`
+# subcommand is the Rust port of `scripts/seed.ts` and drives the domain
+# libraries directly — db/config/auth/types for the seeding flow, tokio for
+# its async runtime, uuid for row ids, and sqlx for the three statements that
+# have no library seam yet (org lookup/insert by slug, user lookup by
+# username, owner password-hash reset).
+auth = { workspace = true }
+config = { workspace = true }
+db = { workspace = true }
+types = { workspace = true }
+tokio.workspace = true
+uuid.workspace = true
+sqlx.workspace = true

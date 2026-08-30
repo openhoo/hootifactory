@@ -643,6 +643,10 @@ fn error_json(status: StatusCode, message: impl Into<String>) -> RegistryRespons
 /// must match the package's own `arch`; a URL filename segment (named-publish
 /// route, authorization scoped to that segment) must equal the canonical
 /// `<name>-<version>.apk` derived from `.PKGINFO` (confused-deputy guard).
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear publish transaction keeps protocol ordering auditable"
+)]
 async fn handle_alpine_publish(
     arch: &str,
     data: Bytes,

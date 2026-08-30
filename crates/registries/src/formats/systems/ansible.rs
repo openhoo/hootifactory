@@ -377,7 +377,9 @@ fn requires_ansible(metadata: &AnsibleVersionMeta) -> String {
         .and_then(|deps| deps.get("ansible"))
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
-        .unwrap_or("*")
+        // Modern ansible-core parses this as a Python specifier set; `*`
+        // is no longer valid. `>=0` remains the protocol's accept-all value.
+        .unwrap_or(">=0")
         .to_string()
 }
 
@@ -656,28 +658,21 @@ fn multipart_field<'a>(boundary: &str, body: &'a [u8], wanted: &str) -> Option<&
             if !line.to_ascii_lowercase().starts_with("content-disposition:") {
                 continue;
             }
-            let lower = line.to_ascii_lowercase();
-            let mut from = 0usize;
-            while let Some(rel) = lower[from..].find(wanted) {
-                let at = from + rel;
-                let segment_start = lower[..at].rfind(';').map_or(0, |i| i + 1);
-                if lower[segment_start..at].bytes().all(|b| b.is_ascii_whitespace()) {
-                    let after = &line[at + wanted.len()..];
-                    if let Some(value) = after.strip_prefix('=') {
-                        let value = value.trim_start();
-                        let candidate = if let Some(quoted) = value.strip_prefix('"') {
-                            quoted.find('"').map(|end| &quoted[..end])
-                        } else {
-                            let end = value.find(';').unwrap_or(value.len());
-                            Some(value[..end].trim())
-                        };
-                        if candidate == Some("") {
-                            break;
-                        }
-                        return Some(&body[data_start..next]);
-                    }
+            for parameter in line.split(';').skip(1) {
+                let Some((key, raw_value)) = parameter.trim().split_once('=') else {
+                    continue;
+                };
+                if !key.trim().eq_ignore_ascii_case("name") {
+                    continue;
                 }
-                from = at + wanted.len();
+                let raw_value = raw_value.trim();
+                let value = raw_value
+                    .strip_prefix('"')
+                    .and_then(|quoted| quoted.strip_suffix('"'))
+                    .unwrap_or(raw_value);
+                if value == wanted {
+                    return Some(&body[data_start..next]);
+                }
             }
         }
         cursor = next + crlf.len();
@@ -685,15 +680,21 @@ fn multipart_field<'a>(boundary: &str, body: &'a [u8], wanted: &str) -> Option<&
 }
 
 fn multipart_boundary(content_type: &str) -> Option<String> {
-    if let Some(segment) = content_type.split(';').next() {
-        let segment = segment.trim_start();
-        let rest = segment.strip_prefix("boundary=")?;
+    let mut segments = content_type.split(';');
+    if !segments.next()?.trim().eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    for segment in segments {
+        let segment = segment.trim();
+        let Some(rest) = segment.strip_prefix("boundary=") else {
+            continue;
+        };
         let rest = rest.trim();
         if let Some(quoted) = rest.strip_prefix('"') {
             let end = quoted.find('"')?;
             return Some(quoted[..end].to_string());
         }
-        return Some(rest.trim_end().to_string());
+        return (!rest.is_empty()).then(|| rest.to_string());
     }
     None
 }
@@ -788,6 +789,10 @@ fn build_ansible_version_metadata(plan: &UploadPlan, digest: &str) -> AnsibleVer
 /// client-declared sha256, parse its MANIFEST, reject duplicates, store the
 /// blob immutably, and respond with the galaxy import-task envelope (202 with
 /// a `task` URL the client polls until completed).
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear publish transaction keeps protocol ordering auditable"
+)]
 async fn handle_ansible_publish(
     content_type: Option<&str>,
     body: Body,
@@ -1473,6 +1478,27 @@ mod tests {
         concat!("sha256:", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     const HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+    #[test]
+    fn multipart_boundary_accepts_real_content_type_parameters() {
+        assert_eq!(
+            multipart_boundary("multipart/form-data; boundary=hoot-boundary"),
+            Some("hoot-boundary".into())
+        );
+        assert_eq!(
+            multipart_boundary("Multipart/Form-Data; charset=utf-8; boundary=\"quoted-boundary\""),
+            Some("quoted-boundary".into())
+        );
+        assert_eq!(multipart_boundary("application/json; boundary=nope"), None);
+        assert_eq!(multipart_boundary("multipart/form-data"), None);
+    }
+
+    #[test]
+    fn multipart_field_matches_name_parameter_not_filename_text() {
+        let body = b"--hoot\r\nContent-Disposition: form-data; name=\"file\"; filename=\"artifact.tar.gz\"\r\nContent-Type: application/gzip\r\n\r\npayload\r\n--hoot--\r\n";
+        assert_eq!(multipart_field("hoot", body, "file"), Some(b"payload".as_slice()));
+        assert_eq!(multipart_field("hoot", body, "sha256"), None);
+    }
+
     /// Build a single-member USTAR tar (one file) as bytes, mirroring the TS
     /// `buildTar` fixture helper.
     fn build_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1807,6 +1833,13 @@ mod tests {
             serde_json::json!(["Jane Doe <jane@example.test>"])
         );
         assert_eq!(detail["manifest"], sample_manifest());
+    }
+
+    #[test]
+    fn missing_requires_ansible_uses_valid_accept_all_specifier() {
+        let mut metadata = stored("1.2.3", "2026-01-02T00:00:00.000Z").metadata;
+        metadata.manifest["collection_info"]["dependencies"] = serde_json::json!({});
+        assert_eq!(requires_ansible(&metadata), ">=0");
     }
 
     #[test]

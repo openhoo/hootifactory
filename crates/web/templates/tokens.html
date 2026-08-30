@@ -1,0 +1,67 @@
+{% extends "app_shell.html" %}
+{% block title %}API Tokens — Hootifactory{% endblock %}
+{% block page %}
+<div class="page-head">
+  <div class="page-title">
+    <h1>API Tokens</h1>
+    <p>Org API tokens for authenticating clients and CI.</p>
+  </div>
+</div>
+
+<div class="card">
+  <form method="post" action="/tokens/create" class="form-row">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf_token }}">
+    <label class="field" style="width:220px;"><span>Token name</span>
+      <input class="input" name="name" value="{{ name_value }}" placeholder="ci-pipeline" data-testid="token-name">
+    </label>
+    <label class="field" style="width:180px;"><span>Permission</span>
+      <select class="input" name="permission" onchange="var p=this.value;document.getElementById('repo-scope-field').style.display=(p.startsWith('repository.')&&p!=='repository.create')||p.startsWith('package.')||p.startsWith('artifact.')||p.startsWith('policy.')?'block':'none'">
+        {% if grant_options.is_empty() %}
+        <option value="">No grantable permissions</option>
+        {% endif %}
+        {% for o in grant_options %}
+        <option value="{{ o }}" {% if o == selected_permission.as_str() %}selected{% endif %}>{{ o }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field" id="repo-scope-field" style="width:220px;{% if !show_pattern_field %}display:none;{% endif %}"><span>Repository pattern</span>
+      <input class="input" name="repository_pattern" value="{{ pattern_value }}" placeholder="repo or team/*" data-testid="token-repository">
+    </label>
+    <label class="field" style="width:140px;"><span>Expires (days, optional)</span>
+      <input class="input" name="expiry_days" value="{{ expiry_days_value }}">
+    </label>
+    <button type="submit" class="btn btn-primary" data-testid="token-create">Create token</button>
+  </form>
+
+  {% if let Some(err) = error %}
+  <p class="banner banner-error mt">{{ err }}</p>
+  {% endif %}
+
+  {% if let Some(secret) = secret %}
+  <div class="secret-banner banner mt" data-testid="token-secret">
+    <div class="label">Copy this now — it won't be shown again.</div>
+    <code>{{ secret }}</code>
+  </div>
+  {% endif %}
+</div>
+
+<div class="card table-wrap">
+  <table class="table">
+    <thead>
+      <tr>
+        <th>Name</th>
+        {% if can_see_owners %}<th>Owner</th>{% endif %}
+        <th>Prefix</th><th>Type</th><th>Grants</th><th>Last used</th><th>Status</th><th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in tokens %}
+      {% include "partials/token_row.html" %}
+      {% endfor %}
+      {% if tokens.is_empty() %}
+      <tr><td colspan="8"><div class="empty"><strong>No tokens yet</strong>Create a token above to authenticate your clients.</div></td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

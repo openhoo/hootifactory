@@ -281,6 +281,10 @@ fn stream_bytes(bytes: Vec<u8>) -> registry::ByteStream {
 /// Maven upload handler (`handleMavenUpload`): every PUT is stored as a
 /// path-scoped asset; the primary `.pom` additionally projects a
 /// package/version with parsed deps.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear upload transaction keeps protocol ordering auditable"
+)]
 async fn handle_maven_upload(
     path: &str,
     req: &mut RegistryRequest,

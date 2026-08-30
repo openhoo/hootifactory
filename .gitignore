@@ -30,9 +30,6 @@ scratch/
 .vscode/*
 !.vscode/extensions.json
 
-# generated
-apps/web/src/routeTree.gen.ts
-
 # local review artifacts
 .omp-review/
 wave1/

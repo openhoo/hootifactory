@@ -434,6 +434,10 @@ async fn reference_artifact_digest(
 /// Ivy upload handler (`handleIvyUpload`): every PUT is stored as a
 /// path-scoped asset; the descriptor additionally projects a package/version
 /// (`org#module` at `revision`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear upload transaction keeps protocol ordering auditable"
+)]
 async fn handle_ivy_upload(
     path: &str,
     req: &mut RegistryRequest,
@@ -467,6 +471,7 @@ async fn handle_ivy_upload(
                 asset: None,
             })
             .await?;
+        ctx.data.staging_put_key(&checksum_source_key(path), Bytes::from(bytes.clone())).await?;
         let name = ivy_package_name(&descriptor.organisation, &descriptor.module);
         ctx.data
             .upsert_asset(AssetUpsertInput {
@@ -573,6 +578,7 @@ async fn handle_ivy_upload(
             asset: None,
         })
         .await?;
+    ctx.data.staging_put_key(&checksum_source_key(path), Bytes::from(bytes.clone())).await?;
     let scannable = coords.as_ref().map(|_c| is_scannable_ivy_artifact(path));
     let scan = match (&coords, scannable) {
         (Some(coords), Some(true)) => Some(registry::ScanTag {

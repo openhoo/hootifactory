@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}Hootifactory{% endblock %}</title>
+    <script>
+      /* No-FOUC theme bootstrap: apply the cookie preference before paint. */
+      (function () {
+        try {
+          var match = document.cookie.match(/(?:^|;\s*)hoot_theme=(light|system|dark)/);
+          var pref = match ? match[1] : "system";
+          var dark = pref === "dark" ||
+            (pref !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          if (dark) document.documentElement.classList.add("dark");
+        } catch (e) { /* no-op */ }
+      })();
+    </script>
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/theme.js" defer></script>
+  </head>
+  <body>
+    {% block body %}{% endblock %}
+  </body>
+</html>

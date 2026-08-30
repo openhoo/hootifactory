@@ -256,6 +256,8 @@ pub struct ServeBlobDirective {
     pub digest: String,
     pub content_type: String,
     pub download_filename: Option<String>,
+    /// Inclusive byte range for a partial response.
+    pub byte_range: Option<(i64, i64)>,
     pub extra_headers: Vec<(String, String)>,
     /// Response served when scan policy blocks the blob
     /// (default: 403 "blocked by scan policy").
@@ -412,6 +414,8 @@ pub struct VersionBlobInput {
     pub scope: String,
     /// Asset ref replaced by this write (`previousDigest`).
     pub previous_digest: Option<String>,
+    /// Optional asset row attached to the resulting package version.
+    pub asset: Option<AssetWriteInput>,
 }
 
 /// `upsertPackageVersionWithBlobRef` opts (`packages/versions.ts`).
@@ -526,12 +530,21 @@ pub struct UploadSessionCreate {
 }
 
 /// Finalization mode of [`RegistryData::upload_session_complete_chunked`]:
-/// commit an uploaded blob ref under the session lock (`commitBlobWithRef`)
-/// or just record the finalized offset for a zero-body PUT (`commit`).
+/// commit an uploaded blob ref only when the locked session still matches the
+/// snapshot assembled by the caller, or record an explicit offset.
 #[derive(Debug)]
 pub enum ChunkedCompletion {
-    Uploaded { put: BlobPut, media_type: Option<String>, kind: String, blob_scope: String },
-    FinalizeOffset { offset_bytes: i64 },
+    Uploaded {
+        put: BlobPut,
+        media_type: Option<String>,
+        kind: String,
+        blob_scope: String,
+        expected_offset_bytes: i64,
+        expected_multipart: Option<String>,
+    },
+    FinalizeOffset {
+        offset_bytes: i64,
+    },
 }
 
 /// `upsertRegistryAsset` input (`assets/assets.ts`):
@@ -992,7 +1005,7 @@ pub trait RegistryData: Send + Sync {
         &self,
         package: &PackageHandle,
         version: &str,
-        compute: Box<dyn FnOnce(Option<&PatchVersionRow>) -> PatchDecision + Send>,
+        compute: Box<dyn for<'a> FnOnce(Option<&'a PatchVersionRow>) -> PatchDecision + Send>,
     ) -> Result<serde_json::Value, DataError>;
 
     /// `versions.updateMetadata` (`updatePackageVersionMetadata`).
@@ -1137,8 +1150,8 @@ pub trait RegistryData: Send + Sync {
         stream: ByteStream,
     ) -> Result<i64, DataError>;
 
-    /// Finalize a chunked session under its row lock; `Some(stored)` only for
-    /// the uploaded-blob completion (`ChunkedCompletion::Uploaded`).
+    /// Finalize a chunked session under its row lock; uploaded completion is
+    /// rejected when its offset/multipart snapshot became stale.
     async fn upload_session_complete_chunked(
         &self,
         scope: &str,
@@ -1668,7 +1681,7 @@ pub(crate) mod test_support {
             &self,
             _package: &PackageHandle,
             _version: &str,
-            compute: Box<dyn FnOnce(Option<&PatchVersionRow>) -> PatchDecision + Send>,
+            compute: Box<dyn for<'a> FnOnce(Option<&'a PatchVersionRow>) -> PatchDecision + Send>,
         ) -> Result<serde_json::Value, DataError> {
             Ok(compute(None).result)
         }
@@ -2262,6 +2275,10 @@ pub(crate) mod test_support {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single stateful roundtrip test keeps OCI store operation ordering explicit"
+    )]
     async fn oci_content_store_fake_roundtrip() {
         use hooti_core::errors::RegistryErrorCode;
 

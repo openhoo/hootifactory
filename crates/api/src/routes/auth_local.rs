@@ -12,7 +12,7 @@ use types::Principal;
 use crate::error_response::ApiError;
 use crate::routes::audit::{self, AuditEntry};
 use crate::routes::auth_helpers;
-use crate::routes::auth_schemas::{LoginBody, RegisterBody};
+use crate::routes::auth_schemas::{LoginBody, NormalizedRegisterBody, RegisterBody};
 use crate::routes::auth_throttle::ThrottledPasswordAuthResult;
 use crate::routes::validation::validate_json_body;
 use crate::state::AppState;
@@ -77,80 +77,66 @@ pub async fn breached_password_rejection(state: &AppState, password: &str) -> Op
     )
 }
 
-/// POST /api/auth/register.
-pub async fn register(
-    State(state): State<AppState>,
+async fn parse_registration_request(
     request: axum::http::Request<axum::body::Body>,
-) -> Response {
-    if !state.env.auth.allow_registration {
-        tracing::warn!("registration rejected because it is disabled");
-        return (StatusCode::FORBIDDEN, axum::Json(json!({ "error": "registration is disabled" })))
-            .into_response();
-    }
+) -> Result<NormalizedRegisterBody, Response> {
     let headers = request.headers().clone();
     let body: RegisterBody =
-        match validate_json_body(&headers, request.into_body(), "invalid registration request")
-            .await
-        {
-            Ok(body) => body,
-            Err(response) => return response,
-        };
-    let body = match body.normalized() {
-        Ok(body) => body,
-        Err(message) => {
-            return ApiError::http(StatusCode::BAD_REQUEST, "BAD_REQUEST", message).into_response();
-        }
-    };
+        validate_json_body(&headers, request.into_body(), "invalid registration request").await?;
+    body.normalized().map_err(|message| {
+        ApiError::http(StatusCode::BAD_REQUEST, "BAD_REQUEST", message).into_response()
+    })
+}
 
-    let throttle = match crate::routes::auth_throttle::consume_registration_attempt(
-        &state,
+async fn validate_registration_attempt(
+    state: &AppState,
+    body: &NormalizedRegisterBody,
+) -> Result<(), Response> {
+    let throttle = crate::routes::auth_throttle::consume_registration_attempt(
+        state,
         &body.username,
         &body.email,
     )
     .await
-    {
-        Ok(throttle) => throttle,
-        Err(err) => return err.into_response(),
-    };
+    .map_err(IntoResponse::into_response)?;
     if let Some(retry_after) = throttle.throttled {
         tracing::warn!(retry_after, "registration rejected by throttle");
-        return too_many(retry_after, "too many registration attempts, try again later");
+        return Err(too_many(retry_after, "too many registration attempts, try again later"));
     }
-
-    if let Some(response) = breached_password_rejection(&state, &body.password).await {
+    if let Some(response) = breached_password_rejection(state, &body.password).await {
         tracing::warn!("registration rejected for breached password");
-        return response;
+        return Err(response);
     }
+    Ok(())
+}
 
-    match auth::create_local_user(
-        &state.db,
-        &auth::CreateLocalUserInput {
-            username: body.username.clone(),
-            email: body.email.clone(),
-            password: body.password.clone(),
-            display_name: Some(body.display_name.clone()),
-        },
+async fn registration_success_response(state: &AppState, user: db::UserRow) -> Response {
+    let mut response = (
+        StatusCode::CREATED,
+        axum::Json(json!({
+            "user": { "id": user.id, "username": user.username, "email": user.email }
+        })),
     )
-    .await
+        .into_response();
+    // includeUserAgent: false parity — no UA captured at registration.
+    if let Err(err) =
+        auth_helpers::create_request_session(state, &mut response, user.id, None, None).await
     {
-        Ok(user) => {
-            let mut response = (
-                StatusCode::CREATED,
-                axum::Json(json!({
-                    "user": { "id": user.id, "username": user.username, "email": user.email }
-                })),
-            )
-                .into_response();
-            // includeUserAgent: false parity — no UA captured at registration.
-            if let Err(err) =
-                auth_helpers::create_request_session(&state, &mut response, user.id, None, None)
-                    .await
-            {
-                tracing::warn!(error = %err, "session creation after registration failed");
-            }
-            tracing::info!(user_id = %user.id, "user registered");
-            response
-        }
+        tracing::warn!(error = %err, "session creation after registration failed");
+    }
+    tracing::info!(user_id = %user.id, "user registered");
+    response
+}
+
+async fn create_registration(state: &AppState, body: NormalizedRegisterBody) -> Response {
+    let input = auth::CreateLocalUserInput {
+        username: body.username,
+        email: body.email,
+        password: body.password,
+        display_name: Some(body.display_name),
+    };
+    match auth::create_local_user(&state.db, &input).await {
+        Ok(user) => registration_success_response(state, user).await,
         Err(auth::AuthError::Db(err)) if hooti_core::is_unique_violation(&err) => {
             tracing::warn!("registration rejected for duplicate username or email");
             (
@@ -166,11 +152,32 @@ pub async fn register(
     }
 }
 
+/// POST /api/auth/register.
+pub async fn register(
+    State(state): State<AppState>,
+    request: axum::http::Request<axum::body::Body>,
+) -> Response {
+    if !state.env.auth.allow_registration {
+        tracing::warn!("registration rejected because it is disabled");
+        return (StatusCode::FORBIDDEN, axum::Json(json!({ "error": "registration is disabled" })))
+            .into_response();
+    }
+    let body = match parse_registration_request(request).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if let Err(response) = validate_registration_attempt(&state, &body).await {
+        return response;
+    }
+    create_registration(&state, body).await
+}
+
 /// POST /api/auth/login.
 pub async fn login(
     State(state): State<AppState>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
+    let ip = crate::request_ip::request_client_ip(&state.env, &request);
     let headers = request.headers().clone();
     let body: LoginBody =
         match validate_json_body(&headers, request.into_body(), "invalid login request").await {
@@ -184,7 +191,6 @@ pub async fn login(
         }
     };
 
-    let ip = crate::request_ip::client_ip(&state.env, None, None);
     let result = match crate::routes::auth_throttle::authenticate_user_password_with_throttle(
         &state,
         &body.username,

@@ -1971,7 +1971,9 @@ impl RegistryPlugin for NugetAdapter {
         if m.param("version").is_some() {
             parse_nuget_version_input(m.param("version").unwrap_or_default())?;
         }
-        if let Some(file) = m.param("file") {
+        if m.entry.handler_id == "download"
+            && let Some(file) = m.param("file")
+        {
             parse_nuget_file(file, "invalid package filename")?;
         }
         Ok((self.permission)(method, m))

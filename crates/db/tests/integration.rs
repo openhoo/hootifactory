@@ -67,50 +67,51 @@ async fn blob_refs_delete_trigger_decrements_refcount() {
     let Some(db) = connect_or_skip().await else { return };
     db.run_migrations().await.expect("migrations");
 
-    let pool = db.pool();
-    sqlx::query("BEGIN").execute(pool).await.unwrap();
+    let mut tx = db.pool().begin().await.unwrap();
     let result: Result<(), sqlx::Error> = async {
         sqlx::query(
             "INSERT INTO organizations (slug, display_name) VALUES ('trig-org', 'Trig Org')",
         )
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "INSERT INTO repositories (org_id, name, module_id, mount_path, storage_prefix)
              SELECT id, 'trig-repo', 'docker', 'trig/repo', 'tenants/trig'
              FROM organizations WHERE slug = 'trig-org'",
         )
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "INSERT INTO blobs (digest, size_bytes, storage_key, ref_count)
              VALUES ('sha256:deadbeef', 4, 'blobs/sha2/de/ad/deadbeef', 1)",
         )
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "INSERT INTO blob_refs (digest, kind, repository_id, scope)
              VALUES ('sha256:deadbeef', 'layer',
                      (SELECT id FROM repositories WHERE mount_path = 'trig/repo'), 'x@1')",
         )
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
 
         // Deleting the ref must decrement ref_count to 0 and flip state to
         // pending_delete with a pending_since stamp (trigger contract).
-        sqlx::query("DELETE FROM blob_refs WHERE digest = 'sha256:deadbeef'").execute(pool).await?;
+        sqlx::query("DELETE FROM blob_refs WHERE digest = 'sha256:deadbeef'")
+            .execute(&mut *tx)
+            .await?;
 
         let (ref_count, state): (i32, String) = sqlx::query_as(
             "SELECT ref_count, state::text FROM blobs WHERE digest = 'sha256:deadbeef'",
         )
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
         assert_eq!(ref_count, 0);
         assert_eq!(state, "pending_delete");
         Ok(())
     }
     .await;
-    sqlx::query("ROLLBACK").execute(pool).await.unwrap();
+    tx.rollback().await.unwrap();
     result.expect("trigger behavior holds");
 }
 
@@ -118,30 +119,31 @@ async fn blob_refs_delete_trigger_decrements_refcount() {
 async fn permission_grant_checks_are_enforced() {
     let Some(db) = connect_or_skip().await else { return };
     db.run_migrations().await.expect("migrations");
-    let pool = db.pool();
-
-    sqlx::query("BEGIN").execute(pool).await.unwrap();
+    let mut tx = db.pool().begin().await.unwrap();
     let result: Result<(), sqlx::Error> = async {
         sqlx::query("INSERT INTO organizations (slug, display_name) VALUES ('ck-org', 'Ck Org')")
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
         sqlx::query("INSERT INTO users (email, username) VALUES ('ck@example.com', 'ckuser')")
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
 
         // system.admin requires an org-less, scope-less, USER-subject row;
         // attaching it to an org must violate permission_grants_scoped_ck.
+        sqlx::query("SAVEPOINT admin_with_org").execute(&mut *tx).await?;
         let admin_with_org = sqlx::query(
             "INSERT INTO permission_grants (org_id, user_id, permission)
              SELECT o.id, u.id, 'system.admin'
              FROM organizations o, users u
              WHERE o.slug = 'ck-org' AND u.username = 'ckuser'",
         )
-        .execute(pool)
+        .execute(&mut *tx)
         .await;
         assert!(admin_with_org.is_err(), "system.admin scoped to an org must violate scoped_ck");
+        sqlx::query("ROLLBACK TO SAVEPOINT admin_with_org").execute(&mut *tx).await?;
 
         // num_nonnulls(user_id, group_id, token_id) = 1.
+        sqlx::query("SAVEPOINT two_subjects").execute(&mut *tx).await?;
         let two_subjects = sqlx::query(
             "INSERT INTO permission_grants (org_id, user_id, group_id, permission)
              SELECT o.id,
@@ -150,9 +152,10 @@ async fn permission_grant_checks_are_enforced() {
                     'org.read'
              FROM organizations o WHERE o.slug = 'ck-org'",
         )
-        .execute(pool)
+        .execute(&mut *tx)
         .await;
         assert!(two_subjects.is_err(), "two subjects must violate one_subject_ck");
+        sqlx::query("ROLLBACK TO SAVEPOINT two_subjects").execute(&mut *tx).await?;
 
         // A valid non-system grant passes both checks.
         sqlx::query(
@@ -161,12 +164,12 @@ async fn permission_grant_checks_are_enforced() {
              FROM organizations o, users u
              WHERE o.slug = 'ck-org' AND u.username = 'ckuser'",
         )
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
         Ok(())
     }
     .await;
-    sqlx::query("ROLLBACK").execute(pool).await.unwrap();
+    tx.rollback().await.unwrap();
     result.expect("grant checks behave as specified");
 }
 

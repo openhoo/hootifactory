@@ -80,36 +80,119 @@ fn internal_error() -> Response {
         .into_response()
 }
 
+async fn parse_reset_request(
+    request: axum::http::Request<axum::body::Body>,
+) -> Result<PasswordResetRequestBody, Response> {
+    let headers = request.headers().clone();
+    validate_json_body(&headers, request.into_body(), "invalid password reset request").await
+}
+
+async fn enforce_reset_request_throttle(
+    state: &AppState,
+    email: &str,
+    ip: &str,
+) -> Result<(), Response> {
+    let throttle = crate::routes::auth_throttle::consume_password_reset_request(state, email, ip)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    if let Some(retry_after) = throttle.throttled {
+        tracing::warn!(ip, retry_after, "password reset request rejected by throttle");
+        return Err(retry_after_response(
+            retry_after,
+            "too many password reset requests, try again later",
+        ));
+    }
+    Ok(())
+}
+
+fn audit_reset_email(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    ip: &str,
+    result: types::AuditResult,
+    detail: Option<serde_json::Value>,
+) {
+    audit::audit(
+        state,
+        None,
+        None,
+        AuditEntry {
+            action: "auth.password_reset_email".to_owned(),
+            result: Some(result),
+            resource_type: Some("user".to_owned()),
+            resource_id: Some(user_id.to_string()),
+            ip: Some(ip.to_owned()),
+            detail,
+            ..AuditEntry::default()
+        },
+    );
+}
+
+async fn queue_password_reset_email(state: &AppState, user: auth::PasswordResetUser, ip: &str) {
+    let job = match create_password_reset_email(state, user.id, &user.email).await {
+        Ok(job) => job,
+        Err(err) => {
+            tracing::error!(user_id = %user.id, error = %err, "password reset token creation failed");
+            return;
+        }
+    };
+    record_reset_email_delivery(state, user.id, ip, auth_helpers::enqueue_email(state, &job).await);
+}
+
+fn record_reset_email_delivery(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    ip: &str,
+    delivery: Result<(), String>,
+) {
+    match delivery {
+        Ok(()) => {
+            tracing::info!(%user_id, "password reset email queued");
+            audit_reset_email(state, user_id, ip, audit::AUDIT_SUCCESS, None);
+        }
+        Err(err) => {
+            tracing::error!(%user_id, error = %err, "password reset email failed");
+            audit_reset_email(
+                state,
+                user_id,
+                ip,
+                audit::AUDIT_FAILURE,
+                Some(json!({ "error": err })),
+            );
+        }
+    }
+}
+
+async fn process_reset_request(state: &AppState, email: &str, ip: &str) {
+    match auth::find_password_reset_user(&state.db, email).await {
+        Ok(Some(user)) => queue_password_reset_email(state, user, ip).await,
+        Ok(None) => {
+            // Timing normalizer: unknown/inactive emails cost equivalent
+            // throwaway work so responses cannot enumerate accounts.
+            if let Err(err) = auth::dummy_password_reset_work(&state.db).await {
+                tracing::error!(error = %err, "password reset dummy work failed");
+            }
+        }
+        Err(err) => {
+            // Swallow like the dummy-work branch so a transient DB error can't
+            // reopen the account-existence side channel with a 500.
+            tracing::error!(error = %err, "password reset user lookup failed");
+        }
+    }
+}
+
 /// POST /api/auth/password-reset/request.
 pub async fn request_reset(
     State(state): State<AppState>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let headers = request.headers().clone();
-    let body: PasswordResetRequestBody =
-        match validate_json_body(&headers, request.into_body(), "invalid password reset request")
-            .await
-        {
-            Ok(body) => body,
-            Err(response) => return response,
-        };
-    let ip = crate::request_ip::client_ip(&state.env, None, None);
-    let throttle = match crate::routes::auth_throttle::consume_password_reset_request(
-        &state,
-        &body.email,
-        &ip,
-    )
-    .await
-    {
-        Ok(t) => t,
-        Err(err) => return err.into_response(),
+    let ip = crate::request_ip::request_client_ip(&state.env, &request);
+    let body = match parse_reset_request(request).await {
+        Ok(body) => body,
+        Err(response) => return response,
     };
-    if let Some(retry_after) = throttle.throttled {
-        tracing::warn!(ip, retry_after, "password reset request rejected by throttle");
-        return retry_after_response(
-            retry_after,
-            "too many password reset requests, try again later",
-        );
+    if let Err(response) = enforce_reset_request_throttle(&state, &body.email, &ip).await {
+        return response;
     }
 
     if !state.env.email.enabled {
@@ -117,66 +200,38 @@ pub async fn request_reset(
         return ok_true();
     }
 
-    let user = match auth::find_password_reset_user(&state.db, &body.email).await {
-        Ok(user) => user,
-        Err(err) => {
-            // Swallow like the dummy-work branch so a transient DB error can't
-            // reopen the account-existence side channel with a 500.
-            tracing::error!(error = %err, "password reset user lookup failed");
-            return ok_true();
-        }
-    };
+    process_reset_request(&state, &body.email, &ip).await;
+    ok_true()
+}
 
-    if let Some(user) = user {
-        match create_password_reset_email(&state, user.id, &user.email).await {
-            Ok(job) => match auth_helpers::enqueue_email(&state, &job).await {
-                Ok(()) => {
-                    tracing::info!(user_id = %user.id, "password reset email queued");
-                    audit::audit(
-                        &state,
-                        None,
-                        None,
-                        AuditEntry {
-                            action: "auth.password_reset_email".to_owned(),
-                            result: Some(audit::AUDIT_SUCCESS),
-                            resource_type: Some("user".to_owned()),
-                            resource_id: Some(user.id.to_string()),
-                            ip: Some(ip),
-                            ..AuditEntry::default()
-                        },
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(user_id = %user.id, error = %err, "password reset email failed");
-                    audit::audit(
-                        &state,
-                        None,
-                        None,
-                        AuditEntry {
-                            action: "auth.password_reset_email".to_owned(),
-                            result: Some(audit::AUDIT_FAILURE),
-                            resource_type: Some("user".to_owned()),
-                            resource_id: Some(user.id.to_string()),
-                            ip: Some(ip),
-                            detail: Some(json!({ "error": err })),
-                            ..AuditEntry::default()
-                        },
-                    );
-                }
-            },
-            Err(err) => {
-                tracing::error!(user_id = %user.id, error = %err, "password reset token creation failed");
-            }
-        }
-    } else {
-        // Timing normalizer: unknown/inactive emails cost equivalent throwaway
-        // work so responses cannot enumerate accounts.
-        if let Err(err) = auth::dummy_password_reset_work(&state.db).await {
-            tracing::error!(error = %err, "password reset dummy work failed");
+async fn parse_reset_confirmation(
+    request: axum::http::Request<axum::body::Body>,
+) -> Result<PasswordResetConfirmBody, Response> {
+    let headers = request.headers().clone();
+    let body: PasswordResetConfirmBody =
+        validate_json_body(&headers, request.into_body(), "invalid password reset confirmation")
+            .await?;
+    body.validated().map_err(|message| {
+        ApiError::http(StatusCode::BAD_REQUEST, "BAD_REQUEST", message).into_response()
+    })
+}
+
+async fn apply_password_reset(
+    state: &AppState,
+    body: &PasswordResetConfirmBody,
+) -> Result<uuid::Uuid, Response> {
+    match auth::reset_password_with_token(&state.db, &body.token, &body.password).await {
+        Ok(Some(reset)) => Ok(reset.user_id),
+        Ok(None) => Err((
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({ "error": "invalid or expired reset token" })),
+        )
+            .into_response()),
+        Err(err) => {
+            tracing::error!(error = %err, "password reset confirm failed");
+            Err(internal_error())
         }
     }
-
-    ok_true()
 }
 
 /// POST /api/auth/password-reset/confirm. One definition only — the earlier
@@ -185,22 +240,9 @@ pub async fn confirm_reset(
     State(state): State<AppState>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let headers = request.headers().clone();
-    let body: PasswordResetConfirmBody = match validate_json_body(
-        &headers,
-        request.into_body(),
-        "invalid password reset confirmation",
-    )
-    .await
-    {
+    let body = match parse_reset_confirmation(request).await {
         Ok(body) => body,
         Err(response) => return response,
-    };
-    let body = match body.validated() {
-        Ok(body) => body,
-        Err(message) => {
-            return ApiError::http(StatusCode::BAD_REQUEST, "BAD_REQUEST", message).into_response();
-        }
     };
 
     // Checked before the token is consumed so a rejected password leaves the
@@ -210,22 +252,11 @@ pub async fn confirm_reset(
         return response;
     }
 
-    let reset = match auth::reset_password_with_token(&state.db, &body.token, &body.password).await
-    {
-        Ok(Some(reset)) => reset,
-        Ok(None) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(json!({ "error": "invalid or expired reset token" })),
-            )
-                .into_response();
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "password reset confirm failed");
-            return internal_error();
-        }
+    let user_id = match apply_password_reset(&state, &body).await {
+        Ok(user_id) => user_id,
+        Err(response) => return response,
     };
-    tracing::info!(user_id = %reset.user_id, "password reset confirmed");
+    tracing::info!(%user_id, "password reset confirmed");
     audit::audit(
         &state,
         None,
@@ -234,7 +265,7 @@ pub async fn confirm_reset(
             action: "auth.password_reset_confirm".to_owned(),
             result: Some(audit::AUDIT_SUCCESS),
             resource_type: Some("user".to_owned()),
-            resource_id: Some(reset.user_id.to_string()),
+            resource_id: Some(user_id.to_string()),
             ..AuditEntry::default()
         },
     );

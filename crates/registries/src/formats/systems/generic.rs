@@ -283,6 +283,7 @@ async fn handle_generic_store(
                 kind: GENERIC_BLOB_KIND.into(),
                 scope,
                 previous_digest,
+                asset: None,
             },
         })
         .await?;

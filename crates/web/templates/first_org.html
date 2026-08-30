@@ -1,0 +1,19 @@
+{% extends "auth_shell.html" %}
+{% block title %}Create organization — Hootifactory{% endblock %}
+{% block auth_card %}
+<div class="card" style="width:360px;">
+  <h2 style="margin:0 0 6px;font-size:17px;">{{ auth.heading }}</h2>
+  <p class="muted small" style="margin:0 0 16px;">Organizations own your repositories and members.</p>
+  <form method="post" action="/ui/first-org">
+    <input type="hidden" name="_csrf" value="{{ auth.csrf_token }}">
+    <label class="field"><span>Slug <span class="hint">(Lowercase letters, numbers and dashes.)</span></span>
+      <input class="input" name="slug" value="{{ slug_value }}" placeholder="acme" data-testid="org-slug" required>
+    </label>
+    <label class="field"><span>Display name</span>
+      <input class="input" name="display_name" value="{{ display_name_value }}" placeholder="Acme, Inc." required>
+    </label>
+    {% if let Some(e) = auth.error %}<p class="banner banner-error">{{ e }}</p>{% endif %}
+    <button type="submit" class="btn btn-primary" style="width:100%;" data-testid="org-create">Create organization</button>
+  </form>
+</div>
+{% endblock %}

@@ -584,6 +584,10 @@ fn plain_text(status: StatusCode, body: &str) -> RegistryResponse {
 /// Upload a `.deb` at `pool_path` (already validated) into the given suite and
 /// component. Returns the TS wire responses verbatim: 201 empty, 409/415/422
 /// plain-text bodies.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear upload transaction keeps protocol ordering auditable"
+)]
 async fn handle_apt_upload(
     pool_path: &str,
     suite: &str,

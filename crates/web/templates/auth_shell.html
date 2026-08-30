@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="auth-wrap">
+  <div class="brand"><span class="brand-mark"></span>Hootifactory</div>
+  <div class="subtitle">{{ auth.subtitle }}</div>
+  {% block auth_card %}{% endblock %}
+  <button type="button" class="theme-toggle" data-theme-toggle aria-label="Theme">{{ auth.theme_label }}</button>
+</div>
+{% endblock %}
