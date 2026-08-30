@@ -562,8 +562,8 @@ fn extract_remote_context(traceparent: &str) -> Context {
 }
 
 /// Process-wide OTLP logger provider installed by [`crate::runtime::init`]
-/// when the Logs signal has an endpoint. opentelemetry 0.31 has no global
-/// logger-provider slot, so the layer keeps its own handle.
+/// when the Logs signal has an endpoint. The logs bridge has no global
+/// logger-provider slot, so the layer keeps its own SDK handle.
 static OTEL_LOG_PROVIDER: LazyLock<Mutex<Option<SdkLoggerProvider>>> =
     LazyLock::new(|| Mutex::new(None));
 
